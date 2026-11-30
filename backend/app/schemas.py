@@ -133,8 +133,8 @@ class NotificationSettingUpdate(BaseModel):
 
 class MonthlyFinancialIn(BaseModel):
     month: str
-    revenue: float = 0
-    operating_profit: float = 0
+    revenue: float
+    operating_profit: float
     raw_material_cost: float = 0
     labor_cost: float = 0
     other_cost: float = 0
@@ -146,21 +146,21 @@ class MonthlyFinancialIn(BaseModel):
 class ProductMonthlyIn(BaseModel):
     month: str
     product_name: str
-    revenue: float = 0
-    cost: float = 0
+    revenue: float
+    cost: float
 
 
 class CustomerMonthlyIn(BaseModel):
     month: str
     customer_name: str
     country: str = ""
-    revenue: float = 0
+    revenue: float
 
 
 class MaterialPurchaseIn(BaseModel):
     month: str
     material_name: str
-    amount_krw: float = 0
+    amount_krw: float
     currency: str = "KRW"
 
 

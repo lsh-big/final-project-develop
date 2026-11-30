@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { api, fmtNum, fmtWon } from '../api'
+import { api, fmtNum, fmtWon, uploadFinancialFile } from '../api'
 import { useAuth } from '../auth'
 import { Badge, Card, EmptyState, ErrorBox, Loading, SectionTitle } from '../components/ui'
+import { MonthlyClosing, WorkspaceRecords } from './FinancialWorkspace'
 
 const KINDS = {
   financial_monthly: {
@@ -164,10 +165,16 @@ function ChangeHistory({ changes, month, failed, busy, onLoadMore }) {
 
 function UploadPreview({ preview }) {
   const { data_kind: kind, errors, changes, columns } = preview
+  const [errorPage, setErrorPage] = useState(0)
+  const pageSize = 20
+  const firstError = errorPage * pageSize
+  const lastError = Math.min(firstError + pageSize, errors.length)
   return (
     <Card className="overflow-hidden">
       <div className="p-4 sm:p-5">
-        <SectionTitle>업로드 미리보기</SectionTitle>
+        <SectionTitle right={<span className="text-xs text-slate-600">전체 {preview.row_count.toLocaleString('ko-KR')}행</span>}>
+          업로드 미리보기 · {preview.data_kind_label}
+        </SectionTitle>
         <div className="grid grid-cols-2 gap-2 text-sm sm:grid-cols-4">
           {[
             ['신규', preview.inserted, 'green'], ['갱신', preview.updated, 'blue'],
@@ -191,11 +198,17 @@ function UploadPreview({ preview }) {
           <div role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">
             <p className="font-semibold">아래 오류를 수정한 파일을 다시 선택하세요.</p>
             <ul className="mt-2 max-h-44 list-disc space-y-1 overflow-y-auto pl-5">
-              {errors.map(({ row, fields }) => (
+              {errors.slice(firstError, lastError).map(({ row, fields }) => (
                 <li key={row}>{row}행 · {fields.map(({ field, message }) => fieldLabel(kind, field) + ' ' + message).join(' / ')}</li>
               ))}
             </ul>
-            {preview.error_count > errors.length && <p className="mt-2 text-xs">처음 {errors.length}건을 표시합니다.</p>}
+            {errors.length > pageSize && (
+              <div className="mt-3 flex items-center gap-2 text-xs">
+                <button type="button" className={SECONDARY} disabled={!errorPage} onClick={() => setErrorPage(errorPage - 1)}>이전 오류</button>
+                <span aria-live="polite">{firstError + 1}–{lastError} / {errors.length}행</span>
+                <button type="button" className={SECONDARY} disabled={lastError === errors.length} onClick={() => setErrorPage(errorPage + 1)}>다음 오류</button>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -221,7 +234,9 @@ function UploadPreview({ preview }) {
       )}
       {columns.length > 0 && (
         <details className="border-t border-slate-200">
-          <summary className="cursor-pointer px-4 py-3 text-sm font-medium text-slate-700 sm:px-5">검증된 데이터 · 최대 10행</summary>
+          <summary className="cursor-pointer px-4 py-3 text-sm font-medium text-slate-700 sm:px-5">
+            검증 통과 행 예시 · {preview.preview.length}행
+          </summary>
           <DataTable columns={columns.map(field => fieldLabel(kind, field))}>
             {preview.preview.map((row, index) => (
               <tr key={index}>
@@ -241,6 +256,7 @@ export default function InternalData() {
   const [month, setMonth] = useState(() => KST_MONTH.format(new Date()))
   const [kind, setKind] = useState('financial_monthly')
   const [tab, setTab] = useState('data')
+  const showRegistration = ['data', 'upload', 'history', 'changes'].includes(tab)
   const [summary, setSummary] = useState(null)
   const [rows, setRows] = useState(null)
   const [uploads, setUploads] = useState(null)
@@ -250,6 +266,7 @@ export default function InternalData() {
   const [file, setFile] = useState(null)
   const [preview, setPreview] = useState(null)
   const [busy, setBusy] = useState('')
+  const requestInProgress = useRef(false)
   const [revision, setRevision] = useState(0)
   const [feedback, setFeedback] = useState({ message: '', error: '' })
   const [loadErrors, setLoadErrors] = useState({})
@@ -263,13 +280,13 @@ export default function InternalData() {
     let active = true
     setSummary(null)
     setLoadErrors(previous => ({ ...previous, summary: '' }))
-    if (month) {
+    if (month && showRegistration) {
       api('/api/financial/summary?month=' + encodeURIComponent(month))
         .then(data => { if (active) setSummary(data) })
         .catch(error => { if (active) setLoadErrors(previous => ({ ...previous, summary: error.message })) })
     }
     return () => { active = false }
-  }, [month, revision])
+  }, [month, revision, showRegistration])
 
   useEffect(() => {
     let active = true
@@ -332,7 +349,8 @@ export default function InternalData() {
   }
 
   const perform = async (action, operation) => {
-    if (busy) return
+    if (requestInProgress.current) return
+    requestInProgress.current = true
     clearFeedback()
     setBusy(action)
     try {
@@ -340,6 +358,7 @@ export default function InternalData() {
     } catch (error) {
       setFeedback({ message: '', error: error.message })
     } finally {
+      requestInProgress.current = false
       setBusy('')
     }
   }
@@ -364,7 +383,11 @@ export default function InternalData() {
       for (const [field, label, type, required] of config.fields) {
         const value = String(form[field]).trim()
         if (!value && required) throw new Error(label + ' 값을 입력하세요.')
-        if (value) body[field] = type === 'text' ? value : Number(value)
+        if (value) {
+          const parsed = type === 'text' ? value : Number(value)
+          if (type !== 'text' && !Number.isFinite(parsed)) throw new Error(label + '에는 유한한 숫자를 입력하세요.')
+          body[field] = parsed
+        }
       }
       if (!editing && rows?.some(row => !config.identity || row[config.identity] === body[config.identity])) {
         if (!window.confirm('이 식별값의 데이터가 이미 있습니다. 기존 값을 갱신할까요?')) return
@@ -389,33 +412,33 @@ export default function InternalData() {
     })
   }
 
-  const upload = confirm => perform(confirm ? 'confirm' : 'preview', async () => {
-    if (!confirm) setPreview(null)
-    const body = new FormData()
-    body.append('file', file)
-    body.append('data_kind', kind)
-    if (confirm) body.append('preview_token', preview.preview_token)
-    let result
-    try {
-      result = await api('/api/financial/upload' + (confirm ? '' : '/preview'), { method: 'POST', formData: body })
-    } catch (error) {
-      if (confirm) setPreview(null)
-      throw error
-    }
-    if (!confirm) {
-      setPreview(result)
-      return
-    }
-    changeView('data')
-    if (result.months.length === 1) setMonth(result.months[0])
-    setRevision(value => value + 1)
-    const analysis = result.pipeline ? ' · 분석 ' + result.pipeline.new_analyses + '건 생성' : ''
-    setFeedback({
-      error: '', message: '등록 완료 · 신규 ' + result.inserted + '건 · 갱신 ' + result.updated
-        + '건 · 변경 없음 ' + result.unchanged + '건' + analysis
-        + (result.warnings.length ? ' · ' + result.warnings.join(' / ') : ''),
+  const canConfirmUpload = Boolean(file && preview?.data_kind === kind && preview.can_confirm && preview.preview_token)
+  const upload = confirm => {
+    if (!file || (confirm && !canConfirmUpload)) return
+    return perform(confirm ? 'confirm' : 'preview', async () => {
+      if (!confirm) setPreview(null)
+      let result
+      try {
+        result = await uploadFinancialFile(file, kind, confirm ? preview.preview_token : null)
+      } catch (error) {
+        if (confirm) setPreview(null)
+        throw error
+      }
+      if (!confirm) {
+        setPreview(result)
+        return
+      }
+      changeView('data')
+      if (!result.months.includes(month) && result.months.length) setMonth(result.months.at(-1))
+      setRevision(value => value + 1)
+      const analysis = result.pipeline ? ' · 분석 ' + result.pipeline.new_analyses + '건 생성' : ''
+      setFeedback({
+        error: '', uploaded: true, message: '등록 완료 · 신규 ' + result.inserted + '건 · 갱신 ' + result.updated
+          + '건 · 변경 없음 ' + result.unchanged + '건' + analysis
+          + (result.warnings.length ? ' · ' + result.warnings.join(' / ') : ''),
+      })
     })
-  })
+  }
 
   const downloadTemplate = () => perform('template', async () => {
     const blob = await api('/api/financial/template?data_kind=' + encodeURIComponent(kind))
@@ -438,7 +461,7 @@ export default function InternalData() {
           <p className="mt-1 text-sm text-slate-600">기준 월별 등록 현황을 확인하고, 재무 데이터를 검증한 뒤 저장합니다.</p>
         </div>
         <div className="flex flex-wrap items-end gap-2">
-          <label className="grid gap-1 text-xs font-medium text-slate-600">
+          {(showRegistration || tab === 'closing') && <label className="grid gap-1 text-xs font-medium text-slate-600">
             기준 월
             <input type="month" required min="0001-01" max="9999-12" className={INPUT} value={month} disabled={Boolean(busy)}
               onChange={event => {
@@ -451,8 +474,8 @@ export default function InternalData() {
                 setEditing(false)
                 clearFeedback()
               }} />
-          </label>
-          {canWrite && (
+          </label>}
+          {canWrite && showRegistration && (
             <>
               <button type="button" className={SECONDARY} disabled={Boolean(busy)} onClick={() => openForm()}>직접 입력</button>
               <button type="button" className={PRIMARY} disabled={Boolean(busy)} onClick={() => changeView('upload')}>파일 업로드</button>
@@ -461,7 +484,7 @@ export default function InternalData() {
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-2 sm:gap-3 xl:grid-cols-4">
+      {showRegistration && <div className="grid grid-cols-2 gap-2 sm:gap-3 xl:grid-cols-4">
         {Object.entries(KINDS).map(([key, item]) => {
           const data = summary?.[key]
           const countLabel = data
@@ -483,11 +506,12 @@ export default function InternalData() {
             </button>
           )
         })}
-      </div>
+      </div>}
 
-      <nav aria-label="내부 데이터 관리" className="flex gap-1 overflow-x-auto border-b border-slate-200">
+      <nav aria-label="내부 데이터 관리" className="flex flex-wrap gap-1 border-b border-slate-200">
         {[['data', '등록 데이터'], ...(canWrite ? [['upload', '파일 업로드']] : []), ['history', '업로드 이력'],
-          ['changes', '변경 이력']].map(([key, label]) => (
+          ['changes', '변경 이력'], ['settlements', '외화 결제예정'], ['loans', '차입금 현황'],
+          ['closing', '월별 마감']].map(([key, label]) => (
           <button key={key} type="button" disabled={Boolean(busy)} aria-current={tab === key ? 'page' : undefined}
             onClick={() => changeView(key)}
             className={'whitespace-nowrap border-b-2 px-4 py-2 text-sm font-medium '
@@ -497,8 +521,13 @@ export default function InternalData() {
         ))}
       </nav>
 
-      <ErrorBox error={feedback.error || loadErrors.summary || loadErrors.table} />
-      {feedback.message && <p role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">{feedback.message}</p>}
+      {showRegistration && <ErrorBox error={feedback.error || loadErrors.summary || loadErrors.table} />}
+      {feedback.message && (
+        <div className="flex flex-wrap items-center gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+          <p role="status">{feedback.message}</p>
+          {feedback.uploaded && <button type="button" className="font-semibold underline" onClick={() => changeView('history')}>업로드 이력 보기</button>}
+        </div>
+      )}
 
       {tab === 'data' && (
         <>
@@ -591,14 +620,14 @@ export default function InternalData() {
             </div>
             <p className="mt-3 text-xs text-slate-600">
               파일의 월을 기준으로 등록합니다. 필수 컬럼은 월, {config.fields.filter(([, , , required]) => required).map(([, label]) => label).join(', ')}입니다.
-              비어 있는 선택 항목은 기존 값을 유지합니다.
+              CSV는 UTF-8과 CP949를 지원합니다. 비어 있는 선택 항목은 기존 값을 유지합니다.
             </p>
             <div className="mt-4 flex flex-wrap gap-2">
               <button type="button" className={SECONDARY} disabled={!file || Boolean(busy)} onClick={() => upload(false)}>
                 {busy === 'preview' ? '검증 중…' : '1. 미리보기'}
               </button>
               <button type="button" className={PRIMARY}
-                disabled={!preview?.can_confirm || !preview.preview_token || Boolean(busy)} onClick={() => upload(true)}>
+                disabled={!canConfirmUpload || Boolean(busy)} onClick={() => upload(true)}>
                 {busy === 'confirm' ? '등록 중…' : '2. 등록 확정'}
               </button>
             </div>
@@ -642,6 +671,8 @@ export default function InternalData() {
         <ChangeHistory changes={changes} month={month} failed={Boolean(loadErrors.table)}
           busy={Boolean(busy)} onLoadMore={loadMoreChanges} />
       )}
+      {['settlements', 'loans'].includes(tab) && <WorkspaceRecords key={tab} mode={tab} canWrite={canWrite} />}
+      {tab === 'closing' && <MonthlyClosing key={month} month={month} canWrite={canWrite} />}
     </div>
   )
 }

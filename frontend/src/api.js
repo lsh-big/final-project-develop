@@ -31,7 +31,11 @@ export async function api(path, { method = 'GET', body, formData } = {}) {
     let msg = `오류 ${res.status}`
     try {
       const j = await res.json()
-      msg = j.detail || msg
+      if (Array.isArray(j.detail)) {
+        msg = j.detail.map(item => item.msg).filter(Boolean).join(' · ') || msg
+      } else if (typeof j.detail === 'string') {
+        msg = j.detail
+      }
     } catch { /* ignore */ }
     throw new Error(msg)
   }
@@ -39,6 +43,14 @@ export async function api(path, { method = 'GET', body, formData } = {}) {
     return res.blob()
   }
   return res.json()
+}
+
+export function uploadFinancialFile(file, kind, previewToken = null) {
+  const formData = new FormData()
+  formData.append('file', file)
+  formData.append('data_kind', kind)
+  if (previewToken) formData.append('preview_token', previewToken)
+  return api('/api/financial/upload' + (previewToken ? '' : '/preview'), { method: 'POST', formData })
 }
 
 export function fmtWon(v) {

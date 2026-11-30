@@ -1,7 +1,7 @@
-from datetime import datetime
+from datetime import date, datetime
 
 from sqlalchemy import (
-    String, Integer, Float, Boolean, DateTime, ForeignKey, Text, JSON, Index,
+    String, Integer, BigInteger, Float, Boolean, Date, DateTime, ForeignKey, Text, JSON, Index,
     UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -350,6 +350,51 @@ class InternalDataChange(Base):
     changed_by: Mapped[str] = mapped_column(String(100))
     upload_id: Mapped[int | None] = mapped_column(ForeignKey("upload_records.id"), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class FXSettlement(Base):
+    __tablename__ = "fx_settlements"
+    __table_args__ = (Index("ix_fx_settlements_company_due", "company_id", "due_on"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"))
+    counterparty: Mapped[str] = mapped_column(String(200))
+    direction: Mapped[str] = mapped_column(String(10))
+    currency: Mapped[str] = mapped_column(String(3))
+    amount_minor: Mapped[int] = mapped_column(BigInteger)  # 통화 금액에 100을 곱한 정수
+    due_on: Mapped[date] = mapped_column(Date)
+    status: Mapped[str] = mapped_column(String(10))
+
+
+class LoanBalance(Base):
+    __tablename__ = "loan_balances"
+    __table_args__ = (UniqueConstraint("company_id", "loan_ref", "as_of", name="uq_loan_balance_reference_date"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"))
+    loan_ref: Mapped[str] = mapped_column(String(60))
+    lender: Mapped[str] = mapped_column(String(200))
+    currency: Mapped[str] = mapped_column(String(3))
+    balance_minor: Mapped[int] = mapped_column(BigInteger)
+    rate_units: Mapped[int] = mapped_column(Integer)  # 연이율(%)에 10,000을 곱한 정수
+    rate_type: Mapped[str] = mapped_column(String(10))
+    as_of: Mapped[date] = mapped_column(Date)
+    repricing_on: Mapped[date | None] = mapped_column(Date)
+
+
+class MonthlyClose(Base):
+    __tablename__ = "monthly_closes"
+    __table_args__ = (Index("ix_monthly_closes_company_month", "company_id", "month", "id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    company_id: Mapped[int] = mapped_column(ForeignKey("companies.id"))
+    month: Mapped[str] = mapped_column(String(7))
+    revision: Mapped[str] = mapped_column(String(64))
+    checklist: Mapped[dict] = mapped_column(JSON)
+    confirmed_by_id: Mapped[int] = mapped_column(Integer)
+    confirmed_by: Mapped[str] = mapped_column(String(100))
+    confirmed_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    note: Mapped[str] = mapped_column(Text, default="")
 
 
 class Report(Base):
