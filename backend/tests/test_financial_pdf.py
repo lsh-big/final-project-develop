@@ -3,6 +3,7 @@ from datetime import date
 
 import pytest
 from fpdf import FPDF
+from pypdf import PageObject
 
 from app.services.financial_pdf import _period
 from app.services.report_service import _font_path
@@ -75,6 +76,24 @@ def test_pdf_blocks_other_periods_unknown_units_and_unrelated_upload_kinds(clien
                           data={"pdf_values": '{"revenue":"1234000"}'}).json()
     assert revised["can_confirm"]
     assert revised["preview"][0]["revenue"] == 1234000
+
+
+def test_pdf_preview_reads_korean_text_with_embedded_nulls(client, owner_headers, statement_file, monkeypatch):
+    original_extract = PageObject.extract_text
+
+    def extract_with_nulls(page, *args, **kwargs):
+        # Noto Sans CJK에서 관찰된 널 문자 혼입을 플랫폼과 관계없이 재현한다.
+        return "\x00".join(original_extract(page, *args, **kwargs))
+
+    monkeypatch.setattr(PageObject, "extract_text", extract_with_nulls)
+    files = statement_file("기준 월: 2096년 3월", "매출액 2,500", "영업이익 (10)")
+    response = client.post(UPLOAD + "/preview", headers=owner_headers, files=files)
+    assert response.status_code == 200, response.text
+    preview = response.json()
+    assert preview["can_confirm"]
+    assert preview["pdf"]["period"] == "2096년 3월"
+    assert preview["pdf"]["unit"] == "천원"
+    assert preview["preview"] == [{"month": "2096-03", "revenue": 2500000, "operating_profit": -10000}]
 
 
 @pytest.mark.parametrize(("period", "month"), [

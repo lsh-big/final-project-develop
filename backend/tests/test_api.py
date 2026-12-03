@@ -324,6 +324,67 @@ def test_upload_counts_physical_rows_and_rejects_invalid_amounts_atomically(clie
     assert row["revenue"] == 0
 
 
+@pytest.mark.parametrize(("kind", "identity", "amounts"), [
+    ("product_monthly", "product_name", {"revenue": 2, "cost": 1}),
+    ("customer_monthly", "customer_name", {"revenue": 2}),
+    ("material_purchase", "material_name", {"amount_krw": 2}),
+])
+def test_detail_page_after_200_rows_can_be_confirmed_and_deleted(client, owner_headers, viewer_headers, kind, identity, amounts):
+    from secrets import token_urlsafe
+
+    month = "2096-08"
+    records = f"/api/financial/records/{kind}"
+    body = f"month,{identity},{','.join(amounts)}\n" + "".join(
+        f"{month},검증 {number:03d},{','.join(map(str, amounts.values()))}\n"
+        for number in range(1, 202)
+    )
+    uploaded = client.post("/api/financial/upload", headers=owner_headers, data={"data_kind": kind},
+                           files={"file": ("page.csv", body.encode(), "text/csv")})
+    assert uploaded.status_code == 200, uploaded.text
+    assert uploaded.json()["inserted"] == 201
+
+    def list_page(page, headers=owner_headers, selected_month=month):
+        result = client.get(records, headers=headers, params={"month": selected_month, "page": page})
+        assert result.status_code == 200, result.text
+        return result.json()
+
+    first = list_page(1)
+    assert (len(first["items"]), first["total"], first["total_pages"]) == (200, 201, 2)
+    assert client.get(records, headers=owner_headers, params={"month": month}).json() == first["items"]
+    second = list_page(2, viewer_headers)
+    row, = second["items"]
+    assert row[identity] == "검증 201"
+    assert list_page(1, selected_month="2096-09")["total"] == 0
+
+    update = {"month": month, identity: row[identity], **{field: value + 10 for field, value in amounts.items()}}
+    create_only = {**update, "expected_record_id": None}
+    conflict = client.post(records, headers=owner_headers, json=create_only)
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"]["code"] == "record_exists"
+    assert conflict.json()["detail"]["record_id"] == row["id"]
+    assert list_page(2)["items"] == [row]
+    confirmed = {**update, "expected_record_id": row["id"]}
+    assert client.post(records, headers=viewer_headers, json=confirmed).status_code == 403
+    assert client.post(records, headers=owner_headers, json=confirmed).json()["id"] == row["id"]
+    assert all(list_page(2)["items"][0][field] == update[field] for field in amounts)
+
+    delete_path = f"{records}/{row['id']}"
+    account = client.post("/api/auth/register", json={
+        "email": f"{kind}-pagination@test.dev", "password": token_urlsafe(18), "name": "페이지 검증",
+    })
+    assert account.status_code == 200, account.text
+    other = {"Authorization": f"Bearer {account.json()['token']}"}
+    assert client.post("/api/companies", headers=other, json={"name": "별도 페이지 검증 기업"}).status_code == 200
+    assert list_page(1, other)["total"] == 0
+    assert client.post(records, headers=other, json=confirmed).status_code == 409
+    assert client.delete(delete_path, headers=other).status_code == 404
+    assert client.delete(delete_path, headers=viewer_headers).status_code == 403
+    assert client.delete(delete_path, headers=owner_headers).status_code == 200
+    assert list_page(2)["items"] == []
+    assert list_page(1)["total"] == 200
+    assert client.post(records, headers=owner_headers, json=confirmed).status_code == 409
+
+
 def test_dashboard_and_analysis_refresh_after_internal_data_changes(client, owner_headers):
     from app.utils import month_range
 

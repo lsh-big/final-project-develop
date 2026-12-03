@@ -29,15 +29,19 @@ export async function api(path, { method = 'GET', body, formData } = {}) {
   const ct = res.headers.get('content-type') || ''
   if (!res.ok) {
     let msg = `오류 ${res.status}`
+    let detail
     try {
       const j = await res.json()
-      if (Array.isArray(j.detail)) {
-        msg = j.detail.map(item => item.msg).filter(Boolean).join(' · ') || msg
-      } else if (typeof j.detail === 'string') {
-        msg = j.detail
+      detail = j.detail
+      if (Array.isArray(detail)) {
+        msg = detail.map(item => item.msg).filter(Boolean).join(' · ') || msg
+      } else if (typeof detail === 'string') {
+        msg = detail
+      } else if (typeof detail?.message === 'string') {
+        msg = detail.message
       }
     } catch { /* ignore */ }
-    throw new Error(msg)
+    throw Object.assign(new Error(msg), { detail })
   }
   if (ct.includes('application/pdf') || ct.includes('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')) {
     return res.blob()

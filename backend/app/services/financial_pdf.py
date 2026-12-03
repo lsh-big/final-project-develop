@@ -111,7 +111,8 @@ def extract_financial_pdf(content: bytes) -> dict:
             if len(stream.get_data()) > MAX_PAGE_STREAM_BYTES:
                 raise ValueError("내용이 너무 복잡한 PDF입니다. 손익계산서를 간단한 PDF로 다시 저장하세요.")
             extracted = page.extract_text(extraction_mode="layout", layout_mode_space_vertically=False)
-            text = unicodedata.normalize("NFKC", extracted).replace("−", "-")
+            # 일부 CJK 글꼴의 추출 문자열에 섞인 널 문자를 제거하고 줄 경계는 유지한다.
+            text = unicodedata.normalize("NFKC", extracted.replace("\x00", "")).replace("−", "-")
             has_text |= bool(text.strip())
             lines = [" ".join(line.split()) for line in text.splitlines() if line.strip()]
             if any(re.fullmatch(rf"(?:[가-힣 ]{{0,15}}){TITLE}(?:\s+.*)?", line) for line in lines):

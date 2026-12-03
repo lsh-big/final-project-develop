@@ -44,6 +44,7 @@ DEMO_EVENTS_ENABLED = os.getenv("DEMO_EVENTS_ENABLED", _seed_default) == "1" and
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "")  # 예: http://localhost:11434/v1
 LLM_MODEL = os.getenv("LLM_MODEL", "")
+FINANCIAL_ASSISTANT_LLM_ENABLED = os.getenv("FINANCIAL_ASSISTANT_LLM_ENABLED", "0") == "1"
 
 # --- 외부 데이터 수집 (정식 전환 B) ---
 EXIM_API_KEY = os.getenv("EXIM_API_KEY", "")      # 한국수출입은행 환율 API

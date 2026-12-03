@@ -9,9 +9,9 @@ from datetime import date
 from typing import Annotated
 
 import pandas as pd
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, WithJsonSchema
+from pydantic import BaseModel, Field, WithJsonSchema
 from sqlalchemy import String, func, update
 from sqlalchemy.orm import Session
 
@@ -25,6 +25,7 @@ from ..schemas import (
     CustomerMonthlyIn, MaterialPurchaseIn, MonthlyFinancialIn, ProductMonthlyIn,
 )
 from ..services.financial_pdf import PDF_FIELDS, extract_financial_pdf
+from ..services.financial_assistant import build_answer, question_month
 
 KIND_SCHEMA = {
     "financial_monthly": MonthlyFinancialIn,
@@ -142,24 +143,30 @@ def _record_change(db: Session, user: User, kind: str, row, before: dict | None,
         ))
 
 
+def _change_query(db: Session, company_id: int | None, month: str):
+    return db.query(InternalDataChange, UploadRecord.filename).outerjoin(
+        UploadRecord, (UploadRecord.id == InternalDataChange.upload_id)
+        & (UploadRecord.company_id == InternalDataChange.company_id)
+    ).filter(InternalDataChange.company_id == company_id, InternalDataChange.month == month).order_by(
+        InternalDataChange.id.desc())
+
+
+def _serialize_change(row: InternalDataChange, filename: str | None) -> dict:
+    return {"id": row.id, "data_kind": row.data_kind, "name": row.name, "action": row.action,
+            "method": row.method, "fields": row.fields, "changed_by": row.changed_by,
+            "created_at": row.created_at.isoformat() + "Z", "filename": filename}
+
+
 @router.get("/changes")
 def list_changes(month: str, before_id: int | None = None,
                  user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     _validate_month(month)
-    query = db.query(InternalDataChange, UploadRecord.filename).outerjoin(
-        UploadRecord, (UploadRecord.id == InternalDataChange.upload_id)
-        & (UploadRecord.company_id == InternalDataChange.company_id)
-    ).filter(InternalDataChange.company_id == user.company_id, InternalDataChange.month == month)
+    query = _change_query(db, user.company_id, month)
     if before_id is not None:
         query = query.filter(InternalDataChange.id < before_id)
-    rows = query.order_by(InternalDataChange.id.desc()).limit(51).all()
+    rows = query.limit(51).all()
     return {
-        "items": [
-            {"id": row.id, "data_kind": row.data_kind, "name": row.name, "action": row.action,
-             "method": row.method, "fields": row.fields, "changed_by": row.changed_by,
-             "created_at": row.created_at.isoformat() + "Z", "filename": filename}
-            for row, filename in rows[:50]
-        ],
+        "items": [_serialize_change(row, filename) for row, filename in rows[:50]],
         "next_before_id": rows[49][0].id if len(rows) > 50 else None,
     }
 
@@ -182,6 +189,36 @@ def _customer_reconciliation(db: Session, company_id: int, month: str) -> dict:
         status = "matched" if difference == 0 else "mismatch"
     return {"monthly_total": monthly_total, "customer_total": customer_total, "difference": difference,
             "complete": complete, "can_confirm": difference is not None, "status": status}
+
+
+class FinancialQuestion(BaseModel):
+    month: str
+    question: str = Field(min_length=1, max_length=300)
+
+
+@router.post("/assistant")
+def ask_financial_assistant(body: FinancialQuestion, user: User = Depends(get_current_user),
+                            db: Session = Depends(get_db)):
+    """로그인한 기업의 월별 대사 결과와 변경 이력을 읽는다."""
+    if user.company_id is None:
+        raise HTTPException(400, "소속 기업이 없습니다. 기업을 등록하거나 초대를 수락하세요.")
+    _validate_month(body.month)
+    question = body.question.strip()
+    if not question:
+        raise HTTPException(400, "확인할 질문을 입력하세요.")
+    try:
+        month = question_month(question, body.month)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from None
+
+    reconciliation = _customer_reconciliation(db, user.company_id, month)
+    query = _change_query(db, user.company_id, month)
+    recent = [_serialize_change(row, filename) for row, filename in query.limit(5).all()]
+    candidates = query.filter(InternalDataChange.data_kind.in_(("financial_monthly", "customer_monthly"))).limit(50)
+    revenue_changes = [_serialize_change(row, filename) for row, filename in candidates if "revenue" in (row.fields or {})][:5]
+    # 외부 질의 전에 조회 트랜잭션을 닫는다.
+    db.rollback()
+    return build_answer(question, month, reconciliation, recent, revenue_changes)
 
 
 class CustomerCoverage(BaseModel):
@@ -292,9 +329,11 @@ def delete_monthly(month: str, user: User = Depends(require_write),
 
 @router.get("/records/{data_kind}")
 def list_records(data_kind: str, month: str | None = None,
+                 page: Annotated[int | None, Query(ge=1)] = None,
+                 page_size: Annotated[int, Query(ge=1, le=200)] = 200,
                  user: User = Depends(get_current_user),
                  db: Session = Depends(get_db)):
-    """제품별/거래처별/원자재 데이터 목록 조회"""
+    """페이지를 지정하면 전체 건수와 함께 반환하고, 생략하면 기존 배열 응답을 사용한다."""
     model = KIND_MODELS.get(data_kind)
     if not model or data_kind == "financial_monthly":
         raise HTTPException(400, f"지원하지 않는 데이터 종류입니다: {data_kind}")
@@ -302,12 +341,21 @@ def list_records(data_kind: str, month: str | None = None,
     if month is not None:
         _validate_month(month)
         q = q.filter(model.month == month)
-    rows = q.order_by(model.month.desc(), model.id).limit(200).all()
-    return [
+    ordered = q.order_by(model.month.desc(), model.id)
+    if page is None:
+        rows = ordered.limit(200).all()
+    else:
+        total = q.count()
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        rows = ordered.offset((page - 1) * page_size).limit(page_size).all() if page <= total_pages else []
+    items = [
         {**{c.name: getattr(r, c.name) for c in model.__table__.columns
             if c.name not in ("company_id", "registered_at", "registration_method")}, **_registration(r)}
         for r in rows
     ]
+    if page is None:
+        return items
+    return {"items": items, "total": total, "page": page, "page_size": page_size, "total_pages": total_pages}
 
 
 @router.post("/records/{data_kind}")
@@ -321,8 +369,19 @@ def upsert_record(data_kind: str, body: dict,
         raise HTTPException(400, f"지원하지 않는 데이터 종류입니다: {data_kind}")
     values = _manual_values(data_kind, body)
     month, name_val = values["month"], values[uniq]
+    expected_id = body.get("expected_record_id")
+    if expected_id is not None and (type(expected_id) is not int or expected_id < 1):
+        raise HTTPException(400, "수정 대상 ID가 올바르지 않습니다.")
     _lock_registrations(db, user.company_id)
     row = _manual_target(db, user.company_id, data_kind, values)
+    if "expected_record_id" in body:
+        if expected_id is None and row is not None:
+            raise HTTPException(409, {
+                "code": "record_exists", "record_id": row.id,
+                "message": "같은 식별값의 데이터가 이미 있습니다.",
+            })
+        if expected_id is not None and (row is None or row.id != expected_id):
+            raise HTTPException(409, "수정 대상이 바뀌었습니다. 목록을 새로 확인하세요.")
     before = _data_values(data_kind, row) if row else None
     if row:
         for k, v in values.items():
@@ -543,8 +602,11 @@ def _stored_key(kind: str, row) -> tuple:
 def _manual_target(db: Session, company_id: int, kind: str, values: dict):
     model = KIND_MODELS[kind]
     key = _record_key(kind, values)
-    rows = db.query(model).filter_by(company_id=company_id, month=values["month"]).with_for_update()
-    matches = [row for row in rows if _stored_key(kind, row) == key]
+    query = db.query(model).filter_by(company_id=company_id, month=values["month"])
+    if name := KIND_UNIQ.get(kind):
+        query = query.filter(getattr(model, name) == values[name])
+    # DB의 문자열 정렬 규칙과 관계없이 기존 식별값 비교 방식을 유지한다.
+    matches = [row for row in query.with_for_update() if _stored_key(kind, row) == key]
     if len(matches) > 1:
         raise HTTPException(409, "기존 데이터에 같은 식별값이 여러 건 있습니다.")
     return matches[0] if matches else None

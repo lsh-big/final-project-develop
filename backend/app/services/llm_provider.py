@@ -7,15 +7,43 @@
   근거·불확실성·데이터 출처·"사람이 최종 의사결정" 면책을 반드시 포함한다.
 - Phase C에서 OpenAI 호환 API(/v1/chat/completions) 호출을 구현한다.
 """
+import json
+
+import httpx
 from sqlalchemy.orm import Session
 
-from ..config import LLM_API_KEY, LLM_BASE_URL, LLM_MODEL
+from ..config import FINANCIAL_ASSISTANT_LLM_ENABLED, LLM_API_KEY, LLM_BASE_URL, LLM_MODEL
 from .analysis_engine import run_analyses as rule_run_analyses
 
 
 def llm_enabled() -> bool:
     """LLM 분석 사용 가능 여부 (키·엔드포인트·모델 모두 설정된 경우)."""
     return bool(LLM_API_KEY and LLM_BASE_URL and LLM_MODEL)
+
+
+def request_json(instructions: str, payload: dict) -> dict | None:
+    """내부 데이터 분석 도우미의 질문 분류를 호출한다."""
+    if not FINANCIAL_ASSISTANT_LLM_ENABLED or not llm_enabled():
+        return None
+    try:
+        response = httpx.post(
+            LLM_BASE_URL.rstrip("/") + "/chat/completions",
+            headers={"Authorization": f"Bearer {LLM_API_KEY}"},
+            json={
+                "model": LLM_MODEL,
+                "messages": [
+                    {"role": "system", "content": instructions},
+                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+                ],
+                "response_format": {"type": "json_object"},
+            },
+            timeout=httpx.Timeout(8, connect=2),
+        )
+        response.raise_for_status()
+        parsed = json.loads(response.json()["choices"][0]["message"]["content"])
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, KeyError, IndexError, TypeError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
 
 
 def run_llm_analyses(db: Session, company_id: int, trigger: str = "manual"):
