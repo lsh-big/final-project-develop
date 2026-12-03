@@ -27,6 +27,8 @@ RECONCILIATION_MESSAGES = {
 
 
 def question_month(question: str, selected_month: str) -> str:
+    if re.search(r"연간|분기|반기|작년|전년|올해|연도별", question):
+        raise ValueError("확인할 한 달을 YYYY년 M월 형식으로 지정하세요.")
     explicit = {(int(year), int(month)) for year, month in EXPLICIT_MONTH.findall(question)}
     remainder = EXPLICIT_MONTH.sub("", question)
     selected_year, selected_number = map(int, selected_month.split("-"))
@@ -46,8 +48,8 @@ def question_month(question: str, selected_month: str) -> str:
 
 
 def _rule_intent(question: str) -> str:
-    if re.search(r"대사|차액|불일치|과소|과대", question) or (
-        re.search(r"총매출|매출|거래처", question)
+    if re.search(r"대사|차액|불일치", question) or (
+        "거래처" in question and "매출" in question
         and re.search(r"차이|다르|달라|맞|합계|왜|어긋|비교", question)
     ):
         return "reconciliation"
@@ -58,6 +60,7 @@ def _rule_intent(question: str) -> str:
 
 def build_answer(question: str, month: str, reconciliation: dict, changes: list[dict],
                  revenue_changes: list[dict]) -> dict:
+    rule_intent = _rule_intent(question)
     result = request_json(
         "내부 재무 질의를 분류하세요. 지원 유형은 reconciliation(월별 총매출과 거래처 매출 대사), "
         "changes(최근 등록·수정·삭제 이력), unsupported입니다. "
@@ -69,8 +72,8 @@ def build_answer(question: str, month: str, reconciliation: dict, changes: list[
          "recent_change_count": len(changes), "recent_revenue_change_count": len(revenue_changes)},
     )
     candidate = result.get("intent") if result else None
-    model_used = candidate in INTENTS
-    intent = candidate if model_used else _rule_intent(question)
+    model_used = candidate in INTENTS and rule_intent in ("unsupported", candidate)
+    intent = candidate if model_used else rule_intent
     sources = SOURCES.get(intent, [])
     focus = result.get("focus") if model_used else None
     if focus not in sources:

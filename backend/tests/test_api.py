@@ -332,6 +332,8 @@ def test_upload_counts_physical_rows_and_rejects_invalid_amounts_atomically(clie
 def test_detail_page_after_200_rows_can_be_confirmed_and_deleted(client, owner_headers, viewer_headers, kind, identity, amounts):
     from secrets import token_urlsafe
 
+    from openpyxl import load_workbook
+
     month = "2096-08"
     records = f"/api/financial/records/{kind}"
     body = f"month,{identity},{','.join(amounts)}\n" + "".join(
@@ -355,6 +357,18 @@ def test_detail_page_after_200_rows_can_be_confirmed_and_deleted(client, owner_h
     row, = second["items"]
     assert row[identity] == "검증 201"
     assert list_page(1, selected_month="2096-09")["total"] == 0
+    export = "/api/financial/export"
+    filters = {"month": month, "data_kind": kind}
+    downloaded = client.get(export, headers=viewer_headers, params=filters)
+    assert downloaded.status_code == 200, downloaded.text
+    assert "filename*=UTF-8''" in downloaded.headers["content-disposition"]
+    workbook = load_workbook(io.BytesIO(downloaded.content))
+    sheet = workbook.active
+    assert sheet.max_row == 202
+    assert sheet["A202"].value == month and sheet["B202"].value == "검증 201"
+    assert any(cell.data_type == "n" and cell.value == 2 for cell in sheet[202])
+    assert sheet.auto_filter.ref.endswith("202")
+    workbook.close()
 
     update = {"month": month, identity: row[identity], **{field: value + 10 for field, value in amounts.items()}}
     create_only = {**update, "expected_record_id": None}
@@ -376,6 +390,10 @@ def test_detail_page_after_200_rows_can_be_confirmed_and_deleted(client, owner_h
     other = {"Authorization": f"Bearer {account.json()['token']}"}
     assert client.post("/api/companies", headers=other, json={"name": "별도 페이지 검증 기업"}).status_code == 200
     assert list_page(1, other)["total"] == 0
+    empty = client.get(export, headers=other, params=filters)
+    workbook = load_workbook(io.BytesIO(empty.content))
+    assert workbook.active.max_row == 1
+    workbook.close()
     assert client.post(records, headers=other, json=confirmed).status_code == 409
     assert client.delete(delete_path, headers=other).status_code == 404
     assert client.delete(delete_path, headers=viewer_headers).status_code == 403
@@ -383,6 +401,212 @@ def test_detail_page_after_200_rows_can_be_confirmed_and_deleted(client, owner_h
     assert list_page(2)["items"] == []
     assert list_page(1)["total"] == 200
     assert client.post(records, headers=owner_headers, json=confirmed).status_code == 409
+
+
+def test_excel_export_preserves_numeric_amounts_and_customer_text(client, owner_headers):
+    from openpyxl import load_workbook
+
+    base = "/api/financial"
+    month = "2095-10"
+    monthly = client.post(base + "/monthly", headers=owner_headers, json={
+        "month": month, "revenue": 1_234_567.25, "operating_profit": -120_000,
+    })
+    assert monthly.status_code == 200, monthly.text
+    formula_text = "=1+2"
+    for period, name in [(month, formula_text), ("2095-11", "다음 달 거래처")]:
+        customer = client.post(base + "/records/customer_monthly", headers=owner_headers, json={
+            "month": period, "customer_name": name, "revenue": 5000,
+        })
+        assert customer.status_code == 200, customer.text
+
+    path = base + "/export"
+    for kind, label in [("financial_monthly", "월별 재무"), ("customer_monthly", "거래처별 실적")]:
+        params = {"month": month, "data_kind": kind}
+        response = client.get(path, headers=owner_headers, params=params)
+        assert response.status_code == 200, response.text
+        workbook = load_workbook(io.BytesIO(response.content))
+        sheet = workbook[label]
+        assert sheet.max_row == 2
+        assert sheet.freeze_panes == "A2"
+        if kind == "financial_monthly":
+            assert sheet["B2"].value == 1_234_567.25 and sheet["B2"].data_type == "n"
+            assert sheet["C2"].value == -120_000
+        else:
+            assert sheet["B2"].value == formula_text and sheet["B2"].data_type == "s"
+        workbook.close()
+    assert client.get(path, params=params).status_code == 401
+    assert client.get(path, headers=owner_headers, params={**params, "month": "2095-13"}).status_code == 400
+    assert client.get(path, headers=owner_headers, params={**params, "data_kind": "unknown"}).status_code == 400
+
+
+def test_upload_result_history_stays_fixed_while_current_record_can_be_edited(client, owner_headers, viewer_headers):
+    from secrets import token_urlsafe
+
+    base = "/api/financial"
+    month = "2088-02"
+    kind = "customer_monthly"
+    name = "업로드 이력 검증 거래처 01"
+
+    def upload_csv(filename, content):
+        response = client.post(base + "/upload", headers=owner_headers, data={"data_kind": kind},
+                               files={"file": (filename, ("month,customer_name,revenue\n" + content).encode(), "text/csv")})
+        assert response.status_code == 200, response.text
+        return response.json()["upload_id"]
+
+    first = upload_csv("first-results.csv", "".join(
+        f"{month},업로드 이력 검증 거래처 {number:02d},1200\n" for number in range(1, 52)
+    ))
+    second = upload_csv("second-results.csv",
+                        f"{month},{name},1500\n{month},업로드 이력 검증 거래처 02,1200\n2088-03,다른 달 거래처,500\n")
+    unchanged = upload_csv("unchanged-results.csv", f"{month},{name},1500\n")
+    first_path, second_path, unchanged_path = (f"{base}/uploads/{id_}/results" for id_ in (first, second, unchanged))
+
+    first_results = client.get(first_path, headers=viewer_headers).json()
+    assert len(first_results["items"]) == 50 and first_results["next_before_id"]
+    remaining = client.get(first_path, headers=viewer_headers, params={"before_id": first_results["next_before_id"]}).json()
+    assert len(remaining["items"]) == 1 and remaining["next_before_id"] is None
+    assert not {item["id"] for item in first_results["items"]} & {item["id"] for item in remaining["items"]}
+
+    results = client.get(second_path, headers=viewer_headers).json()
+    assert results["months"] == [month, "2088-03"]
+    assert (results["upload"]["inserted"], results["upload"]["updated"], results["upload"]["unchanged"]) == (1, 1, 1)
+    evidence = next(item for item in results["items"] if item["name"] == name)
+    assert evidence["month"] == month and evidence["fields"]["revenue"] == {"before": 1200, "after": 1500}
+    none_changed = client.get(unchanged_path, headers=viewer_headers).json()
+    assert none_changed["upload"]["unchanged"] == 1 and none_changed["items"] == []
+    edit = f"{second_path}/{evidence['id']}/current"
+    assert client.get(edit, headers=viewer_headers).status_code == 403
+    assert client.get(f"{first_path}/{evidence['id']}/current", headers=owner_headers).status_code == 404
+
+    account = client.post("/api/auth/register", json={
+        "email": "upload-result-isolation@test.dev", "password": token_urlsafe(18), "name": "업로드 결과 격리",
+    })
+    other = {"Authorization": f"Bearer {account.json()['token']}"}
+    assert client.post("/api/companies", headers=other, json={"name": "별도 업로드 결과 회사"}).status_code == 200
+    assert client.get(second_path, headers=other).status_code == 404
+    assert client.get(edit, headers=other).status_code == 404
+
+    current = client.get(edit, headers=owner_headers).json()
+    assert current["data_kind"] == kind and current["row"]["revenue"] == 1500
+    row_id = current["row"]["id"]
+    target = f"{base}/records/{kind}"
+    edited = client.post(target, headers=owner_headers, json={
+        "month": month, "customer_name": name, "revenue": 2100, "expected_record_id": row_id,
+    })
+    assert edited.status_code == 200
+    assert client.get(edit, headers=owner_headers).json()["row"]["revenue"] == 2100
+    assert client.get(second_path, headers=viewer_headers).json()["items"] == results["items"]
+    assert client.delete(f"{target}/{row_id}", headers=owner_headers).status_code == 200
+    assert client.get(edit, headers=owner_headers).status_code == 404
+    assert client.get(second_path, headers=viewer_headers).json()["items"] == results["items"]
+
+
+def test_uploaded_monthly_edit_rejects_missing_target(client, owner_headers):
+    base = "/api/financial"
+    month = "2088-04"
+    uploaded = client.post(base + "/upload", headers=owner_headers,
+                           files={"file": ("monthly-results.csv", f"month,revenue,operating_profit\n{month},1200,100\n".encode(), "text/csv")})
+    assert uploaded.status_code == 200, uploaded.text
+    results_path = f"{base}/uploads/{uploaded.json()['upload_id']}/results"
+    evidence, = client.get(results_path, headers=owner_headers).json()["items"]
+    current = client.get(f"{results_path}/{evidence['id']}/current", headers=owner_headers).json()
+    assert current["data_kind"] == "financial_monthly"
+    assert client.delete(base + "/monthly/" + month, headers=owner_headers).status_code == 200
+    stale = client.post(base + "/monthly", headers=owner_headers, json={
+        "month": month, "revenue": 1800, "operating_profit": 120, "expected_record_id": current["row"]["id"],
+    })
+    assert stale.status_code == 409
+    assert not client.get(base + "/monthly", headers=owner_headers, params={"month": month}).json()
+
+
+@pytest.mark.parametrize(("kind", "fields"), [
+    ("financial_monthly", {"revenue": 1234.5, "operating_profit": -10, "raw_material_cost": 0}),
+    ("product_monthly", {"product_name": "복원 제품", "revenue": 1500, "cost": 1000}),
+    ("customer_monthly", {"customer_name": "복원 거래처", "revenue": 1000}),
+    ("material_purchase", {"material_name": "복원 원자재", "amount_krw": 0, "currency": "USD"}),
+])
+def test_restores_deleted_actuals_from_historical_values(client, owner_headers, viewer_headers, kind, fields):
+    month = "2086-08"
+    base = "/api/financial"
+    monthly = kind == "financial_monthly"
+    records = base + ("/monthly" if monthly else f"/records/{kind}")
+    created = client.post(records, headers=owner_headers, json={"month": month, **fields})
+    assert created.status_code == 200, created.text
+    record_id = created.json()["id"]
+    assert client.delete(records + f"/{month if monthly else record_id}", headers=owner_headers).status_code == 200
+
+    def history():
+        return client.get(base + "/changes", headers=owner_headers, params={"month": month}).json()["items"]
+
+    deletion = next(item for item in history() if item["data_kind"] == kind and item["action"] == "deleted")
+    restore_path = f"{base}/changes/{deletion['id']}/restore"
+    before = client.get(restore_path, headers=owner_headers)
+    assert before.status_code == 200, before.text
+    preview = before.json()
+    assert (preview["month"], preview["data_kind"], preview["status"]) == (month, kind, "new")
+    assert all(value["before"] is None for value in preview["fields"].values())
+    assert not client.get(records, headers=owner_headers, params={"month": month}).json()
+    assert client.get(restore_path, headers=viewer_headers).status_code == 403
+    confirmation = {"preview_token": preview["preview_token"]}
+    assert client.post(restore_path, headers=viewer_headers, json=confirmation).status_code == 403
+
+    restored = client.post(restore_path, headers=owner_headers, json=confirmation)
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["status"] == "restored"
+    record, = client.get(records, headers=owner_headers, params={"month": month}).json()
+    assert all(record[field] == value for field, value in fields.items())
+    assert record["registration_method"] == "restore"
+    last = history()[0]
+    assert last["action"] == "restored" and last["method"] == "restore"
+    assert last["changed_by"] != "" and last["created_at"]
+    assert deletion in history()
+    logs = client.get("/api/audit-logs", params={"action": "DATA_RESTORE"}, headers=owner_headers).json()["items"]
+    assert logs[0]["target_type"] == kind and str(deletion["id"]) in logs[0]["detail"]
+    assert client.post(restore_path, headers=owner_headers, json=confirmation).status_code == 409
+    assert client.get(restore_path, headers=owner_headers).json()["status"] == "unchanged"
+
+
+def test_existing_actuals_are_replaced_only_after_fresh_explicit_restore(client, owner_headers):
+    from secrets import token_urlsafe
+
+    month = "2086-10"
+    base = "/api/financial"
+    kind = "customer_monthly"
+    records = base + f"/records/{kind}"
+    form = {"month": month, "customer_name": "다시 등록한 거래처"}
+    first = client.post(records, headers=owner_headers, json={**form, "revenue": 1200}).json()
+    assert client.delete(f"{records}/{first['id']}", headers=owner_headers).status_code == 200
+    history = client.get(base + "/changes", headers=owner_headers, params={"month": month}).json()["items"]
+    restore_path = f"{base}/changes/{history[0]['id']}/restore"
+    assert client.get(f"{base}/changes/{history[1]['id']}/restore", headers=owner_headers).status_code == 404
+    deleted = client.get(restore_path, headers=owner_headers).json()
+    second = client.post(records, headers=owner_headers, json={**form, "revenue": 1800, "country": "한국"}).json()
+    assert client.post(restore_path, headers=owner_headers, json={"preview_token": deleted["preview_token"]}).status_code == 409
+
+    compare = client.get(restore_path, headers=owner_headers).json()
+    assert compare["status"] == "conflict"
+    assert compare["fields"]["revenue"] == {"before": 1800, "after": 1200}
+    assert compare["fields"]["country"] == {"before": "한국", "after": ""}
+    assert client.post(restore_path, headers=owner_headers, json={"preview_token": compare["preview_token"]}).status_code == 409
+    assert client.post(records, headers=owner_headers, json={**form, "revenue": 1900}).status_code == 200
+    assert client.post(restore_path, headers=owner_headers, json={
+        "preview_token": compare["preview_token"], "replace_existing": True,
+    }).status_code == 409
+
+    account = client.post("/api/auth/register", json={
+        "email": "restore-isolation@test.dev", "password": token_urlsafe(18), "name": "복원 격리 검증",
+    })
+    other = {"Authorization": f"Bearer {account.json()['token']}"}
+    assert client.post("/api/companies", headers=other, json={"name": "별도 복원 검증 기업"}).status_code == 200
+    assert client.get(restore_path, headers=other).status_code == 404
+    compare = client.get(restore_path, headers=owner_headers).json()
+    body = {"preview_token": compare["preview_token"], "replace_existing": True}
+    assert client.post(restore_path, headers=other, json=body).status_code == 404
+    confirmed = client.post(restore_path, headers=owner_headers, json=body)
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["id"] == second["id"]
+    row, = client.get(records, headers=owner_headers, params={"month": month}).json()
+    assert row["revenue"] == 1200 and row["country"] == ""
 
 
 def test_dashboard_and_analysis_refresh_after_internal_data_changes(client, owner_headers):

@@ -5,8 +5,9 @@ import io
 import json
 import math
 import re
-from datetime import date
+from datetime import date, timedelta
 from typing import Annotated
+from urllib.parse import quote
 
 import pandas as pd
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
@@ -24,8 +25,9 @@ from ..models import (
 from ..schemas import (
     CustomerMonthlyIn, MaterialPurchaseIn, MonthlyFinancialIn, ProductMonthlyIn,
 )
-from ..services.financial_pdf import PDF_FIELDS, extract_financial_pdf
 from ..services.financial_assistant import build_answer, question_month
+from ..services.financial_export import financial_workbook
+from ..services.financial_pdf import PDF_FIELDS, extract_financial_pdf
 
 KIND_SCHEMA = {
     "financial_monthly": MonthlyFinancialIn,
@@ -127,18 +129,19 @@ def _data_values(kind: str, row) -> dict:
 
 
 def _record_change(db: Session, user: User, kind: str, row, before: dict | None, *,
-                   deleted: bool = False, upload_id: int | None = None) -> None:
+                   deleted: bool = False, upload_id: int | None = None, restored: bool = False) -> None:
     after = {} if deleted else _data_values(kind, row)
     original = before or {}
     fields = {field: {"before": original.get(field), "after": after.get(field)}
               for field in dict.fromkeys([*original, *after]) if original.get(field) != after.get(field)}
     if fields:
         identity = KIND_UNIQ.get(kind)
+        action = "restored" if restored else "deleted" if deleted else "updated" if before is not None else "created"
+        method = "restore" if restored else "upload" if upload_id is not None else "manual"
         db.add(InternalDataChange(
             company_id=user.company_id, month=row.month, data_kind=kind,
             name=getattr(row, identity) if identity else "",
-            action="deleted" if deleted else "updated" if before is not None else "created",
-            method="upload" if upload_id is not None else "manual",
+            action=action, method=method,
             fields=fields, changed_by=user.name, upload_id=upload_id,
         ))
 
@@ -169,6 +172,49 @@ def list_changes(month: str, before_id: int | None = None,
         "items": [_serialize_change(row, filename) for row, filename in rows[:50]],
         "next_before_id": rows[49][0].id if len(rows) > 50 else None,
     }
+
+
+class RestoreConfirmation(BaseModel):
+    preview_token: str = Field(pattern=r"^[0-9a-f]{64}$")
+    replace_existing: bool = False
+
+
+@router.get("/changes/{change_id}/restore")
+def preview_restore(change_id: int, user: User = Depends(require_write), db: Session = Depends(get_db)):
+    preview, _, _ = _restore_plan(db, user.company_id, change_id)
+    return preview
+
+
+@router.post("/changes/{change_id}/restore")
+def restore_deleted_record(change_id: int, body: RestoreConfirmation,
+                           user: User = Depends(require_write), db: Session = Depends(get_db)):
+    _lock_registrations(db, user.company_id)
+    preview, values, row = _restore_plan(db, user.company_id, change_id, for_update=True)
+    if preview["preview_token"] != body.preview_token:
+        raise HTTPException(409, "미리보기 이후 실적이 바뀌었습니다. 현재 값을 다시 확인하세요.")
+    if preview["status"] == "unchanged":
+        return {"id": row.id, "status": "unchanged"}
+    if row is not None and not body.replace_existing:
+        raise HTTPException(409, "이미 등록된 실적이 있습니다. 현재 값과 비교한 뒤 복원을 확정하세요.")
+
+    kind = preview["data_kind"]
+    before = _data_values(kind, row) if row is not None else None
+    if row is None:
+        row = KIND_MODELS[kind](company_id=user.company_id, **values)
+        db.add(row)
+    else:
+        for field, value in values.items():
+            setattr(row, field, value)
+    row.registered_at, row.registration_method = utcnow(), "restore"
+    db.flush()
+    restored_id = row.id
+    _record_change(db, user, kind, row, before, restored=True)
+    audit(db, user, "DATA_RESTORE", kind, restored_id, f"삭제 이력 {change_id} · 기준 월 {row.month}")
+    if kind == "financial_monthly":
+        from ..services.analysis_engine import run_pipeline
+        run_pipeline(db, user.company_id)
+    db.commit()
+    return {"id": restored_id, "status": "restored"}
 
 
 def _customer_reconciliation(db: Session, company_id: int, month: str) -> dict:
@@ -290,6 +336,7 @@ def upsert_monthly(body: Annotated[dict, WithJsonSchema(MonthlyFinancialIn.model
     month = values["month"]
     _lock_registrations(db, user.company_id)
     row = _manual_target(db, user.company_id, "financial_monthly", values)
+    _check_expected_record(body, row)
     before = _data_values("financial_monthly", row) if row else None
     if row:
         for k, v in values.items():
@@ -369,19 +416,9 @@ def upsert_record(data_kind: str, body: dict,
         raise HTTPException(400, f"지원하지 않는 데이터 종류입니다: {data_kind}")
     values = _manual_values(data_kind, body)
     month, name_val = values["month"], values[uniq]
-    expected_id = body.get("expected_record_id")
-    if expected_id is not None and (type(expected_id) is not int or expected_id < 1):
-        raise HTTPException(400, "수정 대상 ID가 올바르지 않습니다.")
     _lock_registrations(db, user.company_id)
     row = _manual_target(db, user.company_id, data_kind, values)
-    if "expected_record_id" in body:
-        if expected_id is None and row is not None:
-            raise HTTPException(409, {
-                "code": "record_exists", "record_id": row.id,
-                "message": "같은 식별값의 데이터가 이미 있습니다.",
-            })
-        if expected_id is not None and (row is None or row.id != expected_id):
-            raise HTTPException(409, "수정 대상이 바뀌었습니다. 목록을 새로 확인하세요.")
+    _check_expected_record(body, row)
     before = _data_values(data_kind, row) if row else None
     if row:
         for k, v in values.items():
@@ -419,23 +456,65 @@ def delete_record(data_kind: str, record_id: int,
     return {"ok": True}
 
 
+def _serialize_upload(row: UploadRecord) -> dict:
+    return {"id": row.id, "filename": row.filename, "file_type": row.file_type,
+            "data_kind": row.data_kind, "data_kind_label": KIND_LABEL.get(row.data_kind, row.data_kind),
+            "status": row.status, "row_count": row.row_count, "warnings": row.warnings,
+            "inserted": row.inserted_count, "updated": row.updated_count,
+            "unchanged": row.unchanged_count, "error_count": row.error_count,
+            "error": row.error, "uploaded_by": row.uploaded_by,
+            "created_at": row.created_at.isoformat() + "Z" if row.created_at else ""}
+
+
 @router.get("/uploads")
 def list_uploads(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    rows = (
-        db.query(UploadRecord)
-        .filter(UploadRecord.company_id == user.company_id)
-        .order_by(UploadRecord.created_at.desc()).limit(50).all()
-    )
-    return [
-        {"id": u.id, "filename": u.filename, "file_type": u.file_type,
-         "data_kind": u.data_kind, "data_kind_label": KIND_LABEL.get(u.data_kind, u.data_kind),
-         "status": u.status, "row_count": u.row_count, "warnings": u.warnings,
-         "inserted": u.inserted_count, "updated": u.updated_count,
-         "unchanged": u.unchanged_count, "error_count": u.error_count,
-         "error": u.error, "uploaded_by": u.uploaded_by,
-         "created_at": u.created_at.isoformat() + "Z" if u.created_at else ""}
-        for u in rows
-    ]
+    rows = db.query(UploadRecord).filter_by(company_id=user.company_id).order_by(
+        UploadRecord.created_at.desc(), UploadRecord.id.desc()).limit(50)
+    return [_serialize_upload(row) for row in rows]
+
+
+def _completed_upload(db: Session, company_id: int | None, upload_id: int) -> UploadRecord:
+    record = db.query(UploadRecord).filter_by(id=upload_id, company_id=company_id, status="완료").first()
+    if record is None:
+        raise HTTPException(404, "완료된 업로드 기록을 찾을 수 없습니다.")
+    return record
+
+
+@router.get("/uploads/{upload_id}/results")
+def upload_results(upload_id: int, before_id: Annotated[int | None, Query(ge=1)] = None,
+                   user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    record = _completed_upload(db, user.company_id, upload_id)
+    query = db.query(InternalDataChange).filter_by(company_id=user.company_id, upload_id=record.id, data_kind=record.data_kind)
+    months = query.with_entities(InternalDataChange.month).distinct().order_by(InternalDataChange.month).all()
+    if before_id is not None:
+        query = query.filter(InternalDataChange.id < before_id)
+    changes = query.order_by(InternalDataChange.id.desc()).limit(51).all()
+    return {
+        "upload": _serialize_upload(record),
+        "months": [month for month, in months],
+        "items": [{**_serialize_change(change, record.filename), "month": change.month} for change in changes[:50]],
+        "next_before_id": changes[49].id if len(changes) > 50 else None,
+    }
+
+
+@router.get("/uploads/{upload_id}/results/{change_id}/current")
+def upload_current_record(upload_id: int, change_id: int, user: User = Depends(require_write),
+                          db: Session = Depends(get_db)):
+    upload = _completed_upload(db, user.company_id, upload_id)
+    change = db.query(InternalDataChange).filter_by(
+        id=change_id, company_id=user.company_id, upload_id=upload.id, data_kind=upload.data_kind).first()
+    if change is None or change.data_kind not in KIND_SCHEMA:
+        raise HTTPException(404, "이 업로드의 등록 항목을 찾을 수 없습니다.")
+    kind = change.data_kind
+    values = {"month": change.month}
+    if name := KIND_UNIQ.get(kind):
+        values[name] = change.name
+    current = _manual_target(db, user.company_id, kind, values, for_update=False)
+    if current is None:
+        raise HTTPException(404, "현재 실적 목록에 이 항목이 없습니다. 업로드 당시 기록은 계속 볼 수 있습니다.")
+    return {"data_kind": kind, "row": {"id": current.id, **{
+        field: getattr(current, field) for field in KIND_SCHEMA[kind].model_fields
+    }}}
 
 
 @router.get("/template")
@@ -458,6 +537,47 @@ def download_template(data_kind: str = "financial_monthly"):
     return StreamingResponse(
         buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": "attachment; filename=dayribbon_upload_template.xlsx"})
+
+
+@router.get("/export")
+def export_records(month: str, data_kind: str, user: User = Depends(get_current_user),
+                   db: Session = Depends(get_db)):
+    """기준 월에 등록된 같은 기업의 실적을 페이지 구분 없이 내려받는다."""
+    _validate_month(month)
+    model = KIND_MODELS.get(data_kind)
+    if model is None:
+        raise HTTPException(400, "지원하지 않는 데이터 종류입니다.")
+    if user.company_id is None:
+        raise HTTPException(400, "소속 기업이 없습니다. 기업을 등록하거나 초대를 수락하세요.")
+
+    fields = list(KIND_SCHEMA[data_kind].model_fields)
+    columns = [(TEMPLATE_HEADERS[field], None) for field in fields]
+    margin_label = {"financial_monthly": "영업이익률 (%)", "product_monthly": "제품 수익률 (%)"}.get(data_kind)
+    if margin_label:
+        columns.append((margin_label, "0.0%"))
+    columns.extend([("마지막 등록 (한국시간)", None), ("등록 방식", None)])
+    query = db.query(model).filter_by(company_id=user.company_id, month=month).order_by(model.id)
+
+    def record_values():
+        methods = {"manual": "직접 입력", "upload": "파일 업로드", "restore": "복원"}
+        for row in query.yield_per(500):
+            values = tuple(getattr(row, field) for field in fields)
+            if margin_label:
+                profit = row.operating_profit if data_kind == "financial_monthly" else row.revenue - row.cost
+                values += (profit / row.revenue if row.revenue else None,)
+            registered_at = row.registered_at + timedelta(hours=9) if row.registered_at else None
+            yield (*values, registered_at, methods.get(row.registration_method))
+
+    label = KIND_LABEL[data_kind]
+    filename = quote(f"{month}_{label.replace(' ', '')}.xlsx")
+    return StreamingResponse(
+        financial_workbook(label, columns, record_values()),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f"attachment; filename=dayribbon_{month}_{data_kind}.xlsx; filename*=UTF-8''{filename}",
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20MB
@@ -599,17 +719,71 @@ def _stored_key(kind: str, row) -> tuple:
     return (row.month, getattr(row, name)) if name else (row.month,)
 
 
-def _manual_target(db: Session, company_id: int, kind: str, values: dict):
+def _check_expected_record(body: dict, row) -> None:
+    if "expected_record_id" not in body:
+        return
+    expected_id = body["expected_record_id"]
+    if expected_id is None:
+        if row is not None:
+            raise HTTPException(409, {
+                "code": "record_exists", "record_id": row.id, "message": "같은 식별값의 데이터가 이미 있습니다.",
+            })
+        return
+    if type(expected_id) is not int or expected_id < 1:
+        raise HTTPException(400, "수정 대상 ID가 올바르지 않습니다.")
+    if row is None or row.id != expected_id:
+        raise HTTPException(409, "수정 대상이 바뀌었습니다. 목록을 새로 확인하세요.")
+
+
+def _manual_target(db: Session, company_id: int, kind: str, values: dict, *, for_update: bool = True):
     model = KIND_MODELS[kind]
     key = _record_key(kind, values)
     query = db.query(model).filter_by(company_id=company_id, month=values["month"])
     if name := KIND_UNIQ.get(kind):
         query = query.filter(getattr(model, name) == values[name])
     # DB의 문자열 정렬 규칙과 관계없이 기존 식별값 비교 방식을 유지한다.
-    matches = [row for row in query.with_for_update() if _stored_key(kind, row) == key]
+    if for_update:
+        query = query.with_for_update()
+    matches = [row for row in query if _stored_key(kind, row) == key]
     if len(matches) > 1:
         raise HTTPException(409, "기존 데이터에 같은 식별값이 여러 건 있습니다.")
     return matches[0] if matches else None
+
+
+def _restore_plan(db: Session, company_id: int, change_id: int, *, for_update: bool = False) -> tuple[dict, dict, object | None]:
+    deleted = db.query(InternalDataChange).filter_by(id=change_id, company_id=company_id, action="deleted").first()
+    if deleted is None or deleted.data_kind not in KIND_SCHEMA:
+        raise HTTPException(404, "복원할 삭제 기록을 찾을 수 없습니다.")
+    kind = deleted.data_kind
+    before_delete = {
+        field: values["before"]
+        for field, values in (deleted.fields or {}).items()
+        if field in KIND_SCHEMA[kind].model_fields and isinstance(values, dict) and values.get("before") is not None
+    }
+    before_delete["month"] = deleted.month
+    if identity := KIND_UNIQ.get(kind):
+        before_delete[identity] = deleted.name
+    values, problems = _validate_values(kind, before_delete)
+    if problems:
+        raise HTTPException(409, "삭제 이력의 필수 값이나 형식이 올바르지 않아 복원할 수 없습니다.")
+    # 삭제 이력에 남은 공백 문자열도 원래 값으로 되돌린다.
+    values.update({field: value for field, value in before_delete.items() if isinstance(value, str)
+                   and isinstance(KIND_MODELS[kind].__table__.columns[field].type, String)})
+
+    current = _manual_target(db, company_id, kind, values, for_update=for_update)
+    changes = {
+        field: {"before": getattr(current, field, None), "after": value}
+        for field, value in values.items() if field not in ("month", KIND_UNIQ.get(kind))
+    }
+    status = "new" if current is None else (
+        "conflict" if any(item["before"] != item["after"] for item in changes.values()) else "unchanged"
+    )
+    snapshot = [company_id, change_id, values, current.id if current else None,
+                _registration(current) if current else None, changes]
+    token = hashlib.sha256(json.dumps(snapshot, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+    return {"change_id": deleted.id, "data_kind": kind, "data_kind_label": KIND_LABEL[kind],
+            "month": deleted.month, "name": deleted.name, "status": status,
+            "fields": changes, "preview_token": token}, values, current
 
 
 def _prepare_df(df: pd.DataFrame, data_kind: str) -> tuple[list, list, list, int]:

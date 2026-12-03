@@ -4,6 +4,7 @@ import { useAuth } from '../auth'
 import { Badge, Card, EmptyState, ErrorBox, Loading, SectionTitle } from '../components/ui'
 import { MonthlyClosing, WorkspaceRecords } from './FinancialWorkspace'
 import FinancialAssistant from './FinancialAssistant'
+import RevenueComparison from './RevenueComparison'
 
 const KINDS = {
   financial_monthly: {
@@ -35,16 +36,9 @@ const INPUT = 'rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm tex
 const CELL = 'whitespace-nowrap px-3 py-2.5'
 const NUMBER_CELL = CELL + ' text-right tabular-nums'
 const EXACT_NUMBER = new Intl.NumberFormat('ko-KR', { maximumSignificantDigits: 21 })
-const METHODS = { manual: '직접 입력', upload: '파일 업로드' }
+const METHODS = { manual: '직접 입력', upload: '파일 업로드', restore: '복원' }
 const PDF_FIELDS = ['revenue', 'operating_profit', 'raw_material_cost', 'labor_cost', 'other_cost']
-const ACTIONS = { created: '등록', updated: '수정', deleted: '삭제' }
-const RECONCILIATION_STATUS = {
-  missing: ['자료 부족', 'slate'],
-  ambiguous: ['월별 재무 중복', 'amber'],
-  unconfirmed: ['범위 미확인', 'slate'],
-  matched: ['합계 일치', 'green'],
-  mismatch: ['합계 불일치', 'amber'],
-}
+const ACTIONS = { created: '등록', updated: '수정', deleted: '삭제', restored: '복원' }
 const KST = new Intl.DateTimeFormat('ko-KR', {
   timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
   hour: '2-digit', minute: '2-digit', hour12: false,
@@ -60,6 +54,15 @@ function fieldLabel(kind, field) {
 function monthLabel(month) {
   const [year, monthNumber] = month.split('-')
   return year + '년 ' + Number(monthNumber) + '월'
+}
+
+function saveExcel(blob, filename) {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 function displayValue(kind, field, value, precise = false) {
@@ -92,14 +95,17 @@ function DataTable({ columns, children, scrollLabel }) {
   )
 }
 
-function RecordsPagination({ result, position, busy, onPageChange }) {
+function RecordsPagination({ result, position, busy, onPageChange, children }) {
   const { page, page_size: pageSize, total, total_pages: totalPages, items } = result
   const offset = (page - 1) * pageSize
   return (
     <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-      <p className="text-xs text-slate-600" role="status">
-        전체 {fmtNum(total)}건{items.length > 0 && ' · ' + fmtNum(offset + 1) + '–' + fmtNum(offset + items.length) + '건 표시'}
-      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="text-xs text-slate-600" role="status">
+          전체 {fmtNum(total)}건{items.length > 0 && ' · ' + fmtNum(offset + 1) + '–' + fmtNum(offset + items.length) + '건 표시'}
+        </p>
+        {children}
+      </div>
       {totalPages > 1 && (
         <nav aria-label={'등록 데이터 페이지 ' + position} className="flex items-center gap-2 text-xs text-slate-600">
           <button type="button" className={SECONDARY + ' min-h-10'} disabled={busy || page <= 1}
@@ -113,46 +119,47 @@ function RecordsPagination({ result, position, busy, onPageChange }) {
   )
 }
 
-function CustomerReconciliation({ data, canWrite, busy, onCoverageChange, onViewData, assistantOpen, onToggleAssistant }) {
-  const [statusLabel, tone] = RECONCILIATION_STATUS[data.status]
+function CustomerReconciliation({ data, canWrite, busy, onCoverageChange, onViewData, onRegisterMissing, assistantOpen, onToggleAssistant }) {
   return (
     <Card className="p-4 sm:p-5">
-      <SectionTitle right={<Badge tone={tone}>{statusLabel}</Badge>}>거래처 매출 대사</SectionTitle>
-      <dl className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-        {[
-          ['월별 총매출', data.monthly_total],
-          ['등록된 거래처 매출 합계', data.customer_total],
-          ['차액 (총매출 − 거래처 합계)', data.difference],
-        ].map(([label, value]) => (
-          <div key={label} className="rounded-lg bg-slate-50 p-3">
-            <dt className="text-xs text-slate-600">{label}</dt>
-            <dd className="mt-1 text-base font-semibold tabular-nums text-slate-900">
-              {value == null ? '—' : value.toLocaleString('ko-KR') + '원'}
-            </dd>
-          </div>
-        ))}
-      </dl>
+      <SectionTitle>매출 기록 비교</SectionTitle>
+      <RevenueComparison data={data} onRegisterMissing={onRegisterMissing} registrationBusy={busy} />
       <div className="mt-3 flex flex-wrap gap-2">
-        <button type="button" className={PRIMARY} disabled={busy} aria-expanded={assistantOpen}
-          aria-controls={assistantOpen ? 'financial-assistant' : undefined} onClick={onToggleAssistant}>이 차이 확인하기</button>
+        <button type="button" className={data.status === 'missing' && canWrite ? SECONDARY : PRIMARY} disabled={busy} aria-expanded={assistantOpen}
+          aria-controls={assistantOpen ? 'financial-assistant' : undefined} onClick={onToggleAssistant}>
+          {assistantOpen ? '분석 도우미 닫기' : '분석 도우미 열기'}
+        </button>
         <button type="button" className={SECONDARY} disabled={busy} aria-controls="registered-data"
           onClick={() => onViewData('financial_monthly')}>월별 재무 보기</button>
         <button type="button" className={SECONDARY} disabled={busy} aria-controls="registered-data"
-          onClick={() => onViewData('customer_monthly')}>거래처 데이터 보기</button>
+          onClick={() => onViewData('customer_monthly')}>거래처별 실적 보기</button>
       </div>
       {canWrite && (
         <label className="mt-3 flex items-center gap-2 text-sm text-slate-700">
           <input type="checkbox" checked={data.complete} disabled={busy || (!data.can_confirm && !data.complete)}
             onChange={event => onCoverageChange(event.target.checked)} className="accent-brand-600" />
-          이달의 전체 거래처 매출을 등록했습니다
+          이번 달 모든 거래처의 매출을 입력했습니다
         </label>
       )}
-      <p className="mt-2 text-xs text-slate-600">전체 거래처를 포함한 달에만 합계 불일치를 표시합니다. 각 합계는 원 단위로 비교합니다.</p>
     </Card>
   )
 }
 
-function ChangeHistory({ changes, month, failed, busy, onLoadMore }) {
+function FieldChanges({ item, columns = ['항목', '이전 값', '이후 값'] }) {
+  return (
+    <DataTable columns={columns}>
+      {Object.entries(item.fields).map(([field, values]) => (
+        <tr key={field}>
+          <td className={CELL}>{fieldLabel(item.data_kind, field)}</td>
+          <td className={CELL}>{displayValue(item.data_kind, field, values.before, true)}</td>
+          <td className={CELL}>{displayValue(item.data_kind, field, values.after, true)}</td>
+        </tr>
+      ))}
+    </DataTable>
+  )
+}
+
+function ChangeHistory({ changes, month, failed, busy, onLoadMore, onRestore }) {
   return (
     <Card className="overflow-hidden">
       <div className="p-4 sm:px-5"><SectionTitle className="mb-0" right={<span className="text-xs text-slate-500">{month}</span>}>데이터 변경 이력</SectionTitle></div>
@@ -166,7 +173,13 @@ function ChangeHistory({ changes, month, failed, busy, onLoadMore }) {
                 <td className={CELL}>{KST.format(new Date(item.created_at))}</td>
                 <td className={CELL}>{KINDS[item.data_kind].label}</td>
                 <td className={CELL}>{item.name || month}</td>
-                <td className={CELL}><Badge tone={item.action === 'deleted' ? 'red' : 'blue'}>{ACTIONS[item.action]}</Badge></td>
+                <td className={CELL}>
+                  <Badge tone={item.action === 'deleted' ? 'red' : item.action === 'restored' ? 'green' : 'blue'}>{ACTIONS[item.action]}</Badge>
+                  {onRestore && item.action === 'deleted' && (
+                    <button type="button" className="ml-2 rounded font-medium text-brand-700 hover:underline disabled:opacity-50"
+                      disabled={busy} onClick={() => onRestore(item.id)}>복원</button>
+                  )}
+                </td>
                 <td className={CELL} title={item.filename || undefined}>{METHODS[item.method]}</td>
                 <td className={CELL}>{item.changed_by}</td>
                 <td className="min-w-44 px-3 py-2.5">
@@ -175,15 +188,7 @@ function ChangeHistory({ changes, month, failed, busy, onLoadMore }) {
                       {Object.keys(item.fields).length}개 항목 보기
                     </summary>
                     {item.filename && <p className="mt-2 break-words text-xs text-slate-600">{item.filename}</p>}
-                    <DataTable columns={['항목', '이전 값', '이후 값']}>
-                      {Object.entries(item.fields).map(([field, values]) => (
-                        <tr key={field}>
-                          <td className={CELL}>{fieldLabel(item.data_kind, field)}</td>
-                          <td className={CELL}>{displayValue(item.data_kind, field, values.before, true)}</td>
-                          <td className={CELL}>{displayValue(item.data_kind, field, values.after, true)}</td>
-                        </tr>
-                      ))}
-                    </DataTable>
+                    <FieldChanges item={item} />
                   </details>
                 </td>
               </tr>
@@ -195,6 +200,104 @@ function ChangeHistory({ changes, month, failed, busy, onLoadMore }) {
             </div>
           )}
         </>
+      )}
+    </Card>
+  )
+}
+
+function RestorePreview({ preview, heading, busy, onCancel, onConfirm }) {
+  const conflict = preview.status === 'conflict'
+  const unchanged = preview.status === 'unchanged'
+  return (
+    <Card role="region" aria-labelledby="restore-preview-heading" className="overflow-hidden">
+      <div className="space-y-2 p-4 sm:p-5">
+        <h2 id="restore-preview-heading" ref={heading} tabIndex={-1} className="scroll-mt-4 text-base font-semibold text-slate-900">실적 복원 미리보기</h2>
+        <p className="break-words text-sm text-slate-700">
+          {monthLabel(preview.month)} · {preview.data_kind_label}{preview.name && ' · ' + preview.name}
+        </p>
+        {conflict ? (
+          <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+            같은 항목이 이미 등록되어 있습니다. 복원을 확정하면 현재 값이 삭제 전 값으로 바뀝니다.
+          </p>
+        ) : (
+          <p className="text-sm text-slate-700">
+            {unchanged ? '현재 실적이 삭제 전 값과 같습니다.' : '이 항목을 삭제 전 값으로 다시 등록합니다.'}
+          </p>
+        )}
+      </div>
+      <FieldChanges item={preview} columns={['항목', '현재 값', '복원할 값']} />
+      <div className="flex flex-wrap gap-2 border-t border-slate-200 p-4 sm:px-5">
+        <button type="button" className={SECONDARY} disabled={Boolean(busy)} onClick={onCancel}>
+          {conflict ? '현재 값 유지' : unchanged ? '닫기' : '취소'}
+        </button>
+        {!unchanged && (
+          <button type="button" className={PRIMARY} disabled={Boolean(busy)} onClick={onConfirm}>
+            {busy === 'restore-confirm' ? '복원 중…' : conflict ? '삭제 전 값으로 바꾸기' : '복원 확정'}
+          </button>
+        )}
+      </div>
+    </Card>
+  )
+}
+
+function UploadResults({ result, canWrite, busy, heading, onClose, onLoadMore, onEditCurrent }) {
+  const { upload, months, items } = result
+  return (
+    <Card role="region" aria-labelledby="upload-result-heading" className="overflow-hidden">
+      <div className="space-y-3 p-4 sm:p-5">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="min-w-0">
+            <h2 id="upload-result-heading" ref={heading} tabIndex={-1}
+              className="scroll-mt-4 text-base font-semibold text-slate-900">업로드 등록 결과</h2>
+            <p className="mt-1 break-words text-sm text-slate-700">{upload.filename} · {upload.data_kind_label}</p>
+          </div>
+          <button type="button" className={SECONDARY} disabled={Boolean(busy)} onClick={onClose}>결과 닫기</button>
+        </div>
+        {months.length > 0 && (
+          <p className="text-sm text-slate-700">
+            변경된 기준 월 {months.length <= 3 ? months.join(', ') : months[0] + ' ~ ' + months.at(-1) + ' · ' + months.length + '개월'}
+          </p>
+        )}
+        <div className="flex flex-wrap gap-2">
+          {[
+            ['신규', upload.inserted, 'green'], ['갱신', upload.updated, 'blue'], ['변경 없음', upload.unchanged, 'slate'],
+          ].map(([label, count, tone]) => (
+            <Badge key={label} tone={tone}>{label} {count == null ? '기록 없음' : fmtNum(count) + '건'}</Badge>
+          ))}
+        </div>
+        {items.length > 0 && <p className="text-xs text-slate-600">아래 값은 업로드 당시 기록입니다. 현재 실적을 수정해도 이 기록은 유지됩니다.</p>}
+      </div>
+      {items.length > 0 ? (
+        <div className="divide-y divide-slate-200 border-t border-slate-200">
+          {items.map(item => (
+            <div key={item.id} className="min-w-0 px-4 py-3 sm:px-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 flex-wrap items-center gap-2 break-words text-sm text-slate-800">
+                  <span className="font-medium">{item.month} · {item.name || upload.data_kind_label}</span>
+                  <Badge tone={item.action === 'created' ? 'green' : 'blue'}>{item.action === 'created' ? '신규' : '갱신'}</Badge>
+                </div>
+                {canWrite && (
+                  <button type="button" className={SECONDARY} disabled={Boolean(busy)}
+                    onClick={() => onEditCurrent(item.id)}>현재 실적 수정</button>
+                )}
+              </div>
+              <details className="mt-2" open={items.length === 1}>
+                <summary className="w-fit cursor-pointer text-sm font-medium text-brand-700">
+                  {Object.keys(item.fields).length}개 항목 변경값 보기
+                </summary>
+                <FieldChanges item={item} />
+              </details>
+            </div>
+          ))}
+          {result.next_before_id && (
+            <div className="p-3 sm:px-5">
+              <button type="button" className={SECONDARY} disabled={Boolean(busy)} onClick={onLoadMore}>등록 결과 더 보기</button>
+            </div>
+          )}
+        </div>
+      ) : (
+        <EmptyState title="업로드 당시 변경값 기록이 없습니다"
+          desc={upload.unchanged === upload.row_count && upload.row_count > 0 ? '모든 행이 기존 값과 같았습니다.' : '이 업로드의 행별 변경값은 보관되어 있지 않습니다.'} />
       )}
     </Card>
   )
@@ -341,7 +444,9 @@ export default function InternalData() {
   const [page, setPage] = useState(1)
   const [recordPage, setRecordPage] = useState(null)
   const [uploads, setUploads] = useState(null)
+  const [uploadResult, setUploadResult] = useState(null)
   const [changes, setChanges] = useState(null)
+  const [restorePreview, setRestorePreview] = useState(null)
   const [form, setForm] = useState(null)
   const [editing, setEditing] = useState(null)
   const [file, setFile] = useState(null)
@@ -355,6 +460,10 @@ export default function InternalData() {
   const [feedback, setFeedback] = useState({ message: '', error: '' })
   const [loadErrors, setLoadErrors] = useState({})
   const dataHeading = useRef(null)
+  const uploadResultHeading = useRef(null)
+  const restoreHeading = useRef(null)
+  const entryForm = useRef(null)
+  const focusNewEntry = useRef(false)
   const focusOnKindChange = useRef(false)
   const config = KINDS[kind]
   const showMargin = kind === 'financial_monthly' || kind === 'product_monthly'
@@ -367,6 +476,8 @@ export default function InternalData() {
   const route = config.identity ? '/api/financial/records/' + kind : '/api/financial/monthly'
   const recordsPath = route + '?month=' + encodeURIComponent(month) + (config.identity ? '&page=' + page : '')
   const changesPath = '/api/financial/changes?month=' + encodeURIComponent(month)
+  const uploadResultId = uploadResult?.upload.id
+  const restorePreviewId = restorePreview?.change_id
 
   useEffect(() => {
     let active = true
@@ -418,7 +529,34 @@ export default function InternalData() {
     focusData()
   }, [kind])
 
+  useEffect(() => {
+    if (!form || !focusNewEntry.current) return
+    focusNewEntry.current = false
+    entryForm.current?.querySelector('input:not([readonly])')?.focus()
+  }, [form])
+
+  useEffect(() => {
+    if (uploadResultId) uploadResultHeading.current?.focus()
+  }, [uploadResultId])
+
+  useEffect(() => {
+    if (restorePreviewId) restoreHeading.current?.focus()
+  }, [restorePreviewId])
+
   const clearFeedback = () => setFeedback({ message: '', error: '' })
+  const selectMonth = nextMonth => {
+    if (nextMonth === month) return
+    setMonth(nextMonth)
+    setPage(1)
+    setSummary(null)
+    setRows(null)
+    setRecordPage(null)
+    setChanges(null)
+    setRestorePreview(null)
+    setForm(null)
+    setEditing(null)
+    clearFeedback()
+  }
   const selectUploadFile = nextFile => {
     setFile(nextFile)
     setPreview(null)
@@ -427,6 +565,8 @@ export default function InternalData() {
   }
   const changeView = (next, nextKind = kind) => {
     clearFeedback()
+    if (next !== 'history') setUploadResult(null)
+    if (next !== 'changes') setRestorePreview(null)
     if (next !== tab || nextKind !== kind) {
       setRows(null)
       setRecordPage(null)
@@ -452,20 +592,26 @@ export default function InternalData() {
 
   const viewAssistantSource = (sourceMonth, source) => {
     setAssistantOpen(false)
-    if (sourceMonth !== month) {
-      setMonth(sourceMonth)
-      setPage(1)
-      setRows(null)
-      setRecordPage(null)
-    }
+    selectMonth(sourceMonth)
     if (source === 'changes') changeView('changes')
     else viewReconciliationData(source)
   }
 
-  const openForm = (row = null) => {
-    changeView('data')
+  const openForm = (row = null, targetKind = kind) => {
+    changeView('data', targetKind)
     setEditing(row)
-    setForm(Object.fromEntries(config.fields.map(([field]) => [field, row?.[field] ?? (field === 'currency' ? 'KRW' : '')])))
+    setForm(Object.fromEntries(KINDS[targetKind].fields.map(([field]) => [field, row?.[field] ?? (field === 'currency' ? 'KRW' : '')])))
+  }
+
+  const registerMissing = (targetKind, targetMonth = month) => {
+    setAssistantOpen(false)
+    if (targetKind === kind && targetMonth === month && form && !editing) {
+      entryForm.current?.querySelector('input')?.focus()
+      return
+    }
+    selectMonth(targetMonth)
+    focusNewEntry.current = true
+    openForm(null, targetKind)
   }
 
   const goToPage = nextPage => {
@@ -506,6 +652,41 @@ export default function InternalData() {
     setChanges(current => ({ items: [...current.items, ...next.items], next_before_id: next.next_before_id }))
   })
 
+  const previewRestore = changeId => perform('restore-preview', async () => {
+    setRestorePreview(await api('/api/financial/changes/' + changeId + '/restore'))
+  })
+
+  const confirmRestore = () => perform('restore-confirm', async () => {
+    try {
+      await api('/api/financial/changes/' + restorePreviewId + '/restore', { method: 'POST', body: {
+        preview_token: restorePreview.preview_token, replace_existing: restorePreview.status === 'conflict',
+      } })
+    } catch (error) {
+      setRestorePreview(null)
+      throw error
+    }
+    setRestorePreview(null)
+    setRevision(value => value + 1)
+    setFeedback({ error: '', message: monthLabel(restorePreview.month) + ' ' + restorePreview.data_kind_label + ' 복원 완료',
+      restoredKind: restorePreview.data_kind })
+  })
+
+  const openUploadResults = uploadId => perform('upload-result', async () => {
+    setUploadResult(await api('/api/financial/uploads/' + uploadId + '/results'))
+  })
+
+  const loadMoreUploadResults = () => perform('upload-result', async () => {
+    const next = await api('/api/financial/uploads/' + uploadResultId + '/results?before_id=' + uploadResult.next_before_id)
+    setUploadResult(current => ({ ...next, items: [...current.items, ...next.items] }))
+  })
+
+  const editUploadedRecord = changeId => perform('open-upload-edit', async () => {
+    const current = await api('/api/financial/uploads/' + uploadResultId + '/results/' + changeId + '/current')
+    selectMonth(current.row.month)
+    focusNewEntry.current = true
+    openForm(current.row, current.data_kind)
+  })
+
   const saveRow = event => {
     event.preventDefault()
     perform('save', async () => {
@@ -522,7 +703,7 @@ export default function InternalData() {
       if (!config.identity && !editing && rows?.length) {
         if (!window.confirm('이 식별값의 데이터가 이미 있습니다. 기존 값을 갱신할까요?')) return
       }
-      if (config.identity) body.expected_record_id = editing?.id ?? null
+      if (config.identity || editing) body.expected_record_id = editing?.id ?? null
       let result
       try {
         result = await api(route, { method: 'POST', body })
@@ -586,13 +767,18 @@ export default function InternalData() {
 
   const downloadTemplate = () => perform('template', async () => {
     const blob = await api('/api/financial/template?data_kind=' + encodeURIComponent(kind))
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = 'dayribbon_' + kind + '.xlsx'
-    link.click()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    saveExcel(blob, 'dayribbon_' + kind + '.xlsx')
   })
+  const downloadRecords = () => perform('export', async () => {
+    const params = new URLSearchParams({ month, data_kind: kind })
+    const blob = await api('/api/financial/export?' + params)
+    saveExcel(blob, month + '_' + config.label.replace(/\s/g, '') + '.xlsx')
+  })
+  const exportButton = (
+    <button type="button" className={SECONDARY} disabled={Boolean(busy) || !rows?.length} onClick={downloadRecords}>
+      {busy === 'export' ? 'Excel 준비 중…' : 'Excel 다운로드'}
+    </button>
+  )
 
   return (
     <div className="min-w-0 space-y-5">
@@ -610,15 +796,7 @@ export default function InternalData() {
             <input type="month" required min="0001-01" max="9999-12" className={INPUT} value={month} disabled={Boolean(busy)}
               onChange={event => {
                 if (!event.target.value || !event.target.validity.valid) return
-                setMonth(event.target.value)
-                setPage(1)
-                setSummary(null)
-                setRows(null)
-                setRecordPage(null)
-                setChanges(null)
-                setForm(null)
-                setEditing(null)
-                clearFeedback()
+                selectMonth(event.target.value)
               }} />
           </label>}
           {canWrite && showData && (
@@ -688,6 +866,8 @@ export default function InternalData() {
         <div className="flex flex-wrap items-center gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
           <p role="status">{feedback.message}</p>
           {feedback.uploaded && <button type="button" className="font-semibold underline" onClick={() => changeView('history')}>업로드 이력 보기</button>}
+          {feedback.restoredKind && <button type="button" className="font-semibold underline"
+            onClick={() => changeView('data', feedback.restoredKind)}>복원한 실적 보기</button>}
         </div>
       )}
 
@@ -696,16 +876,18 @@ export default function InternalData() {
           {summary?.reconciliation && ['financial_monthly', 'customer_monthly'].includes(kind) && (
             <CustomerReconciliation data={summary.reconciliation} canWrite={canWrite}
               busy={Boolean(busy)} onCoverageChange={changeCoverage} onViewData={viewReconciliationData}
+              onRegisterMissing={canWrite ? registerMissing : undefined}
               assistantOpen={assistantOpen} onToggleAssistant={() => setAssistantOpen(open => !open)} />
           )}
           {assistantOpen && (
             <FinancialAssistant key={month + '/' + revision} month={month} kinds={KINDS} fieldLabel={fieldLabel}
-              onClose={() => setAssistantOpen(false)} onViewSource={viewAssistantSource} />
+              onClose={() => setAssistantOpen(false)} onViewSource={viewAssistantSource}
+              onRegisterMissing={canWrite ? registerMissing : undefined} registrationBusy={Boolean(busy)} />
           )}
           {canWrite && form && (
             <Card className="p-4 sm:p-5">
               <SectionTitle>{month} {config.label} {editing ? '수정' : '직접 입력'}</SectionTitle>
-              <form onSubmit={saveRow} className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+              <form id="financial-entry-form" ref={entryForm} onSubmit={saveRow} className="grid grid-cols-2 gap-3 lg:grid-cols-4">
                 {config.fields.map(([field, label, type, required]) => (
                   <label key={field} className="grid min-w-0 gap-1 text-xs font-medium text-slate-600">
                     {label}{type === 'money' ? ' (원)' : type === 'number' ? ' (원/USD)' : ''}{required && ' *'}
@@ -725,7 +907,17 @@ export default function InternalData() {
             <div className="space-y-3 p-4 sm:px-5">
               <h2 id="registered-data-heading" ref={dataHeading} tabIndex={-1}
                 className="scroll-mt-20 rounded text-sm font-semibold text-slate-800 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-brand-600">{config.label}</h2>
-              {recordPage && <RecordsPagination result={recordPage} position="표 위" busy={Boolean(busy)} onPageChange={goToPage} />}
+              {recordPage && (
+                <RecordsPagination result={recordPage} position="표 위" busy={Boolean(busy)} onPageChange={goToPage}>
+                  {exportButton}
+                </RecordsPagination>
+              )}
+              {!config.identity && rows && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-xs text-slate-600">전체 {fmtNum(summary?.[kind]?.count ?? rows.length)}건</p>
+                  {exportButton}
+                </div>
+              )}
               {rows?.length > 0 && <p className="text-xs text-slate-600 sm:hidden">표를 좌우로 밀어 나머지 열을 확인하세요.</p>}
             </div>
             {rows === null ? (!loadErrors.table && <Loading />) : rows.length === 0 ? (
@@ -841,6 +1033,10 @@ export default function InternalData() {
         </>
       )}
 
+      {tab === 'history' && uploadResult && (
+        <UploadResults result={uploadResult} canWrite={canWrite} busy={busy} heading={uploadResultHeading}
+          onClose={() => { setUploadResult(null); clearFeedback() }} onLoadMore={loadMoreUploadResults} onEditCurrent={editUploadedRecord} />
+      )}
       {tab === 'history' && (
         <Card className="overflow-hidden">
           <div className="p-4 sm:px-5"><SectionTitle className="mb-0">최근 업로드 이력</SectionTitle></div>
@@ -858,13 +1054,17 @@ export default function InternalData() {
                   ))}
                   <td className={CELL}>{item.uploaded_by || '—'}</td>
                   <td className={CELL + ' text-xs text-slate-600'}>{item.created_at ? KST.format(new Date(item.created_at)) : '—'}</td>
-                  <td className="min-w-32 px-3 py-2.5 text-xs">
+                  <td className="min-w-32 space-y-2 px-3 py-2.5 text-xs">
+                    {item.status === '완료' && (
+                      <button type="button" className={SECONDARY} disabled={Boolean(busy)}
+                        aria-expanded={uploadResultId === item.id} onClick={() => openUploadResults(item.id)}>등록 결과 보기</button>
+                    )}
                     {item.error || item.warnings ? (
                       <details>
                         <summary className="cursor-pointer font-medium text-brand-700">{item.error ? '실패 원인' : '경고 보기'}</summary>
                         <p className="mt-1 max-w-xs break-words text-slate-700">{item.error || item.warnings}</p>
                       </details>
-                    ) : '—'}
+                    ) : item.status === '완료' ? null : '—'}
                   </td>
                 </tr>
               ))}
@@ -872,9 +1072,13 @@ export default function InternalData() {
           )}
         </Card>
       )}
+      {tab === 'changes' && restorePreview && (
+        <RestorePreview preview={restorePreview} heading={restoreHeading} busy={busy}
+          onCancel={() => { setRestorePreview(null); clearFeedback() }} onConfirm={confirmRestore} />
+      )}
       {tab === 'changes' && (
         <ChangeHistory changes={changes} month={month} failed={Boolean(loadErrors.table)}
-          busy={Boolean(busy)} onLoadMore={loadMoreChanges} />
+          busy={Boolean(busy)} onLoadMore={loadMoreChanges} onRestore={canWrite ? previewRestore : undefined} />
       )}
       {['settlements', 'loans'].includes(tab) && <WorkspaceRecords key={tab} mode={tab} canWrite={canWrite} />}
       {tab === 'closing' && <MonthlyClosing key={month} month={month} canWrite={canWrite} />}

@@ -5,7 +5,7 @@ import { Badge, Card, EmptyState, ErrorBox, Loading, SectionTitle } from '../com
 const ACTION_LABEL = {
   LOGIN: '로그인', LOGOUT: '로그아웃', COMPANY_UPDATE: '기업정보 수정', USER_UPDATE: '사용자 권한 변경',
   FINANCIAL_CREATE: '재무데이터 등록', FINANCIAL_UPDATE: '재무데이터 수정', FINANCIAL_DELETE: '재무데이터 삭제',
-  DATA_UPLOAD: '파일 업로드', DATA_UPLOAD_FAIL: '업로드 실패', ANALYSIS_RUN: '분석 실행',
+  DATA_UPLOAD: '파일 업로드', DATA_UPLOAD_FAIL: '업로드 실패', DATA_RESTORE: '실적 복원', ANALYSIS_RUN: '분석 실행',
   ANALYSIS_REVIEW: '분석 검토', DECISION_CREATE: '의사결정 등록', DECISION_UPDATE: '의사결정 변경',
   FOLLOWUP_CREATE: '후속조치 등록', FOLLOWUP_UPDATE: '후속조치 변경', ALERT_UPDATE: '알림 처리',
   REPORT_GENERATE: '보고서 생성', REPORT_VIEW: '보고서 조회', SETTINGS_UPDATE: '알림설정 변경',
