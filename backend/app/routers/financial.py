@@ -1,4 +1,4 @@
-"""기업 내부 데이터 관리 — 월별 재무 조회/수정 + Excel/CSV 업로드"""
+"""기업 내부 데이터 관리 및 Excel·CSV·PDF 업로드."""
 import csv
 import hashlib
 import io
@@ -24,6 +24,7 @@ from ..models import (
 from ..schemas import (
     CustomerMonthlyIn, MaterialPurchaseIn, MonthlyFinancialIn, ProductMonthlyIn,
 )
+from ..services.financial_pdf import PDF_FIELDS, extract_financial_pdf
 
 KIND_SCHEMA = {
     "financial_monthly": MonthlyFinancialIn,
@@ -403,19 +404,40 @@ def download_template(data_kind: str = "financial_monthly"):
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024  # 20MB
 
 
-def _read_upload(file: UploadFile) -> tuple[pd.DataFrame, str]:
+def _read_upload(file: UploadFile, kind: str, pdf_values: str | None) -> tuple[pd.DataFrame, str, dict | None]:
     name = (file.filename or "").lower()
     content = file.file.read(MAX_UPLOAD_BYTES + 1)
     if len(content) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, f"파일 크기가 {MAX_UPLOAD_BYTES // (1024*1024)}MB를 초과합니다.")
     digest = hashlib.sha256(content).hexdigest()
+    if name.endswith(".pdf"):
+        if kind != "financial_monthly":
+            raise HTTPException(400, "PDF 업로드는 월별 재무에서만 지원합니다.")
+        try:
+            pdf = extract_financial_pdf(content)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        values = {field: source["value"] for field, source in pdf["fields"].items()}
+        if pdf_values is not None:
+            try:
+                edits = json.loads(pdf_values)
+            except (ValueError, RecursionError):
+                raise HTTPException(400, "PDF 금액 수정값을 읽을 수 없습니다.") from None
+            if (not isinstance(edits, dict) or not edits.keys() <= PDF_FIELDS.keys()
+                    or any(not isinstance(value, str) or len(value) > 40 for value in edits.values())):
+                raise HTTPException(400, "PDF 금액 수정값의 항목이나 형식이 올바르지 않습니다.")
+            values.update(edits)
+        row = {"month": pdf["month"], **{field: values.get(field) for field in PDF_FIELDS}}
+        return pd.DataFrame([row], index=[pdf["page"]], dtype=object), digest, pdf
+    if pdf_values is not None:
+        raise HTTPException(400, "PDF 금액 수정값은 PDF 파일에만 사용할 수 있습니다.")
     if name.endswith(".csv"):
         for enc in ("utf-8-sig", "cp949"):
             try:
                 decoded = content.decode(enc)
             except UnicodeDecodeError:
                 continue
-            return _read_csv(decoded), digest
+            return _read_csv(decoded), digest, None
         raise HTTPException(400, "CSV 파일의 인코딩(UTF-8/CP949)을 확인하세요.")
     if name.endswith(".xlsx"):
         try:
@@ -423,8 +445,8 @@ def _read_upload(file: UploadFile) -> tuple[pd.DataFrame, str]:
         except Exception:
             raise HTTPException(400, "Excel 파일을 읽을 수 없습니다. .xlsx 파일을 확인하세요.")
         df.index += 2
-        return df, digest
-    raise HTTPException(400, "지원하지 않는 파일 형식입니다. .csv 또는 .xlsx 파일을 업로드하세요.")
+        return df, digest, None
+    raise HTTPException(400, "지원하지 않는 파일 형식입니다. .csv, .xlsx 또는 월별 재무용 .pdf 파일을 선택하세요.")
 
 
 def _read_csv(content: str) -> pd.DataFrame:
@@ -668,11 +690,16 @@ def _upload_kind(query_kind: str | None, form_kind: str | None) -> str:
 @router.post("/upload/preview")
 def upload_preview(file: UploadFile = File(...), data_kind: str | None = None,
                    form_kind: str | None = Form(None, alias="data_kind"),
+                   pdf_values: str | None = Form(None, max_length=1024),
                    user: User = Depends(require_write), db: Session = Depends(get_db)):
     """등록할 행과 기존 값의 변경 내용을 저장 전에 표시한다."""
     kind = _upload_kind(data_kind, form_kind)
-    df, digest = _read_upload(file)
+    df, digest, pdf = _read_upload(file, kind, pdf_values)
     preview, _ = _inspect_upload(db, user.company_id, kind, df, digest)
+    if pdf is not None:
+        preview["pdf"] = pdf
+        if pdf["blocked_reason"]:
+            preview.update(can_confirm=False, preview_token=None)
     return {"filename": file.filename, "data_kind": kind, "data_kind_label": KIND_LABEL[kind], **preview}
 
 
@@ -680,13 +707,19 @@ def upload_preview(file: UploadFile = File(...), data_kind: str | None = None,
 def upload(file: UploadFile = File(...), data_kind: str | None = None,
            form_kind: str | None = Form(None, alias="data_kind"),
            preview_token: str | None = Form(None),
+           pdf_values: str | None = Form(None, max_length=1024),
            user: User = Depends(require_write), db: Session = Depends(get_db)):
     kind = _upload_kind(data_kind, form_kind)
     rec = UploadRecord(company_id=user.company_id, filename=(file.filename or "upload")[:300],
                        file_type=(file.filename or "").rsplit(".", 1)[-1][:20],
                        data_kind=kind, status="검증 중", uploaded_by=user.name)
     try:
-        df, digest = _read_upload(file)
+        df, digest, pdf = _read_upload(file, kind, pdf_values)
+        if pdf is not None:
+            if pdf["blocked_reason"]:
+                raise HTTPException(400, pdf["blocked_reason"])
+            if not preview_token:
+                raise HTTPException(400, "PDF에서 추출한 금액은 미리보기에서 검증한 뒤 등록하세요.")
         _lock_registrations(db, user.company_id)
         summary, plan = _inspect_upload(db, user.company_id, kind, df, digest, for_update=True)
         rec.row_count = summary["row_count"]
@@ -695,7 +728,8 @@ def upload(file: UploadFile = File(...), data_kind: str | None = None,
             first = summary["errors"][0]
             reason = first["fields"][0]
             label = TEMPLATE_HEADERS.get(reason["field"], reason["field"])
-            raise HTTPException(400, f"오류 {rec.error_count}행 중 첫 오류는 {first['row']}행 {label}입니다. {reason['message']}")
+            location = f"PDF {first['row']}쪽" if pdf is not None else f"{first['row']}행"
+            raise HTTPException(400, f"오류 {rec.error_count}행 중 첫 오류는 {location} {label}입니다. {reason['message']}")
         if preview_token is not None and preview_token != summary["preview_token"]:
             raise HTTPException(409, "미리보기에서 검증한 파일이나 등록 대상이 달라졌습니다. 다시 미리보기로 확인하세요.")
     except HTTPException as exc:

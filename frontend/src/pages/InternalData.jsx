@@ -33,6 +33,7 @@ const SECONDARY = 'rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm
 const INPUT = 'rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 disabled:bg-slate-50'
 const CELL = 'whitespace-nowrap px-3 py-2.5'
 const METHODS = { manual: '직접 입력', upload: '파일 업로드' }
+const PDF_FIELDS = ['revenue', 'operating_profit', 'raw_material_cost', 'labor_cost', 'other_cost']
 const ACTIONS = { created: '등록', updated: '수정', deleted: '삭제' }
 const RECONCILIATION_STATUS = {
   missing: ['자료 부족', 'slate'],
@@ -163,8 +164,41 @@ function ChangeHistory({ changes, month, failed, busy, onLoadMore }) {
   )
 }
 
+function PdfAmounts({ pdf, edits, disabled, onEdit }) {
+  const { fields, page, period, unit, month, blocked_reason: blockedReason } = pdf
+  const fieldInfo = KINDS.financial_monthly.fields.filter(([field]) => PDF_FIELDS.includes(field))
+  return (
+    <div className="mt-4 border-t border-slate-200 pt-4">
+      <SectionTitle>PDF 추출 결과</SectionTitle>
+      <p className="text-sm text-slate-700">
+        원본 {page}쪽 · 기간 {period || '확인 불가'} · 원본 단위 {unit || '확인 불가'}
+        {month && ' · 기준 월 ' + month}
+      </p>
+      {blockedReason && <p role="alert" className="mt-2 text-sm text-amber-800">{blockedReason}</p>}
+      {!blockedReason && <p className="mt-2 text-xs text-slate-600">원본과 대조해 금액을 확인하세요. 수정하는 경우 원 단위로 입력하세요.</p>}
+      <div className="mt-3 grid gap-3 sm:grid-cols-2">
+        {fieldInfo.map(([field, label, , required]) => {
+          const source = fields[field]
+          const hint = source ? '원본 ' + source.page + '쪽 · ' + source.original + ' ' + unit
+            : pdf.ambiguous_fields.includes(field) ? '값이 여러 개이거나 형식을 해석할 수 없습니다.' : '원본에서 금액을 찾지 못했습니다.'
+          return (
+            <label key={field} className="grid gap-1 text-sm text-slate-700">
+              <span>{label} (원){required && ' · 필수'}</span>
+              <input className={INPUT} type="text" inputMode="decimal" maxLength={40}
+                value={edits[field] ?? source?.value ?? ''} disabled={disabled || Boolean(blockedReason)}
+                onChange={event => onEdit(field, event.target.value)} />
+              <span className="text-xs text-slate-600">{hint}</span>
+            </label>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
 function UploadPreview({ preview }) {
   const { data_kind: kind, errors, changes, columns } = preview
+  const rowUnit = preview.pdf ? '쪽' : '행'
   const [errorPage, setErrorPage] = useState(0)
   const pageSize = 20
   const firstError = errorPage * pageSize
@@ -196,10 +230,10 @@ function UploadPreview({ preview }) {
         {preview.warnings.map(warning => <p key={warning} className="mt-2 text-xs text-amber-800">{warning}</p>)}
         {errors.length > 0 && (
           <div role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">
-            <p className="font-semibold">아래 오류를 수정한 파일을 다시 선택하세요.</p>
+            <p className="font-semibold">{preview.pdf ? 'PDF 추출 결과에서 아래 항목을 수정하고 다시 검증하세요.' : '아래 오류를 수정한 파일을 다시 선택하세요.'}</p>
             <ul className="mt-2 max-h-44 list-disc space-y-1 overflow-y-auto pl-5">
               {errors.slice(firstError, lastError).map(({ row, fields }) => (
-                <li key={row}>{row}행 · {fields.map(({ field, message }) => fieldLabel(kind, field) + ' ' + message).join(' / ')}</li>
+                <li key={row}>{row}{rowUnit} · {fields.map(({ field, message }) => fieldLabel(kind, field) + ' ' + message).join(' / ')}</li>
               ))}
             </ul>
             {errors.length > pageSize && (
@@ -218,10 +252,10 @@ function UploadPreview({ preview }) {
             <SectionTitle>갱신되는 값</SectionTitle>
             {preview.updated > changes.length && <p className="mb-3 text-xs text-slate-600">갱신 대상 중 처음 {changes.length}행을 표시합니다.</p>}
           </div>
-          <DataTable columns={['파일 행', '기준 월', '대상', '항목', '기존 값', '변경 값']}>
+          <DataTable columns={[preview.pdf ? '원본 쪽' : '파일 행', '기준 월', '대상', '항목', '기존 값', '변경 값']}>
             {changes.flatMap(change => Object.entries(change.fields).map(([field, values]) => (
               <tr key={change.row + '-' + field}>
-                <td className={CELL}>{change.row}행</td>
+                <td className={CELL}>{change.row}{rowUnit}</td>
                 <td className={CELL}>{change.month}</td>
                 <td className={CELL}>{change.name || KINDS[kind].label}</td>
                 <td className={CELL}>{fieldLabel(kind, field)}</td>
@@ -265,6 +299,8 @@ export default function InternalData() {
   const [editing, setEditing] = useState(false)
   const [file, setFile] = useState(null)
   const [preview, setPreview] = useState(null)
+  const [pdfEdits, setPdfEdits] = useState({})
+  const [pdfNeedsValidation, setPdfNeedsValidation] = useState(false)
   const [busy, setBusy] = useState('')
   const requestInProgress = useRef(false)
   const [revision, setRevision] = useState(0)
@@ -273,6 +309,7 @@ export default function InternalData() {
   const dataHeading = useRef(null)
   const focusOnKindChange = useRef(false)
   const config = KINDS[kind]
+  const isPdf = file?.name.toLowerCase().endsWith('.pdf')
   const route = config.identity ? '/api/financial/records/' + kind : '/api/financial/monthly'
   const changesPath = '/api/financial/changes?month=' + encodeURIComponent(month)
 
@@ -321,6 +358,12 @@ export default function InternalData() {
   }, [kind])
 
   const clearFeedback = () => setFeedback({ message: '', error: '' })
+  const selectUploadFile = nextFile => {
+    setFile(nextFile)
+    setPreview(null)
+    setPdfEdits({})
+    setPdfNeedsValidation(false)
+  }
   const changeView = (next, nextKind = kind) => {
     clearFeedback()
     if (next !== tab || nextKind !== kind) setRows(null)
@@ -329,8 +372,7 @@ export default function InternalData() {
     setForm(null)
     setEditing(false)
     if (next !== 'upload' || nextKind !== kind) {
-      setFile(null)
-      setPreview(null)
+      selectUploadFile(null)
     }
   }
   const viewReconciliationData = nextKind => {
@@ -412,20 +454,22 @@ export default function InternalData() {
     })
   }
 
-  const canConfirmUpload = Boolean(file && preview?.data_kind === kind && preview.can_confirm && preview.preview_token)
+  const canConfirmUpload = Boolean(file && preview?.data_kind === kind && preview.can_confirm && preview.preview_token && !pdfNeedsValidation)
   const upload = confirm => {
     if (!file || (confirm && !canConfirmUpload)) return
     return perform(confirm ? 'confirm' : 'preview', async () => {
-      if (!confirm) setPreview(null)
+      if (!confirm && !isPdf) setPreview(null)
       let result
       try {
-        result = await uploadFinancialFile(file, kind, confirm ? preview.preview_token : null)
+        result = await uploadFinancialFile(file, kind, confirm ? preview.preview_token : null, isPdf ? pdfEdits : null)
       } catch (error) {
-        if (confirm) setPreview(null)
+        if (confirm && isPdf) setPdfNeedsValidation(true)
+        if (confirm && !isPdf) setPreview(null)
         throw error
       }
       if (!confirm) {
         setPreview(result)
+        setPdfNeedsValidation(false)
         return
       }
       changeView('data')
@@ -561,7 +605,7 @@ export default function InternalData() {
               <span className="text-xs text-slate-500">{month}</span>
             </div>
             {rows === null ? (!loadErrors.table && <Loading />) : rows.length === 0 ? (
-              <EmptyState title="선택한 월에 등록된 데이터가 없습니다" desc={canWrite ? '직접 입력하거나 Excel·CSV 파일을 업로드하세요.' : undefined} />
+              <EmptyState title="선택한 월에 등록된 데이터가 없습니다" desc={canWrite ? '직접 입력하거나 파일을 업로드하세요.' : undefined} />
             ) : (
               <>
                 <DataTable columns={[...config.fields.map(([, label]) => label),
@@ -598,33 +642,43 @@ export default function InternalData() {
       {tab === 'upload' && canWrite && (
         <>
           <Card className="p-4 sm:p-5">
-            <SectionTitle>Excel · CSV 파일 업로드</SectionTitle>
+            <SectionTitle>파일 업로드</SectionTitle>
             <div className="grid items-end gap-3 sm:grid-cols-[minmax(140px,1fr)_minmax(200px,2fr)_auto]">
               <label className="grid gap-1 text-xs font-medium text-slate-600">
                 데이터 종류
                 <select value={kind} disabled={Boolean(busy)} className={INPUT} onChange={event => {
                   setKind(event.target.value)
-                  setPreview(null)
+                  selectUploadFile(null)
                   clearFeedback()
                 }}>
                   {Object.entries(KINDS).map(([key, item]) => <option key={key} value={key}>{item.label}</option>)}
                 </select>
               </label>
               <label className="grid min-w-0 gap-1 text-xs font-medium text-slate-600">
-                파일 선택 (.xlsx, .csv)
-                <input type="file" accept=".xlsx,.csv" disabled={Boolean(busy)}
-                  onChange={event => { setFile(event.target.files?.[0] || null); setPreview(null); clearFeedback() }}
+                파일 선택 {kind === 'financial_monthly' ? '(.xlsx, .csv, .pdf)' : '(.xlsx, .csv)'}
+                <input key={kind} type="file" accept={kind === 'financial_monthly' ? '.xlsx,.csv,.pdf' : '.xlsx,.csv'} disabled={Boolean(busy)}
+                  onChange={event => { selectUploadFile(event.target.files?.[0] || null); clearFeedback() }}
                   className={INPUT + ' w-full file:mr-2 file:rounded file:border-0 file:bg-brand-50 file:px-2 file:text-brand-700'} />
               </label>
               <button type="button" className={SECONDARY} disabled={Boolean(busy)} onClick={downloadTemplate}>Excel 양식 받기</button>
             </div>
-            <p className="mt-3 text-xs text-slate-600">
-              파일의 월을 기준으로 등록합니다. 필수 컬럼은 월, {config.fields.filter(([, , , required]) => required).map(([, label]) => label).join(', ')}입니다.
+            {!isPdf && <p className="mt-3 text-xs text-slate-600">
+              Excel·CSV의 필수 컬럼은 월, {config.fields.filter(([, , , required]) => required).map(([, label]) => label).join(', ')}입니다.
               CSV는 UTF-8과 CP949를 지원합니다. 비어 있는 선택 항목은 기존 값을 유지합니다.
-            </p>
+            </p>}
+            {kind === 'financial_monthly' && <p className="mt-2 text-xs text-slate-600">
+              PDF는 텍스트를 선택할 수 있고 기간과 원화 단위가 표시된 월별 손익계산서를 사용하세요. 연간·분기·누계 자료와 스캔 이미지는 등록할 수 없습니다.
+            </p>}
+            {preview?.pdf && <PdfAmounts pdf={preview.pdf} edits={pdfEdits} disabled={Boolean(busy)}
+              onEdit={(field, value) => {
+                setPdfEdits(current => ({ ...current, [field]: value }))
+                setPdfNeedsValidation(true)
+                clearFeedback()
+              }} />}
+            {pdfNeedsValidation && <p role="status" className="mt-3 text-sm text-amber-800">등록을 확정하려면 금액을 다시 검증하세요.</p>}
             <div className="mt-4 flex flex-wrap gap-2">
-              <button type="button" className={SECONDARY} disabled={!file || Boolean(busy)} onClick={() => upload(false)}>
-                {busy === 'preview' ? '검증 중…' : '1. 미리보기'}
+              <button type="button" className={SECONDARY} disabled={!file || Boolean(busy) || Boolean(preview?.pdf?.blocked_reason)} onClick={() => upload(false)}>
+                {busy === 'preview' ? '검증 중…' : preview?.pdf ? '1. 다시 검증' : '1. 미리보기'}
               </button>
               <button type="button" className={PRIMARY}
                 disabled={!canConfirmUpload || Boolean(busy)} onClick={() => upload(true)}>
@@ -632,7 +686,7 @@ export default function InternalData() {
               </button>
             </div>
           </Card>
-          {preview && <UploadPreview preview={preview} />}
+          {preview && !pdfNeedsValidation && !preview.pdf?.blocked_reason && <UploadPreview key={preview.filename + preview.preview_token} preview={preview} />}
         </>
       )}
 

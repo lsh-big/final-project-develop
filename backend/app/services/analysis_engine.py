@@ -360,15 +360,19 @@ def run_analyses(db: Session, company_id: int, trigger: str = "manual") -> list[
         g_sug, trigger))
 
     # B. 사업 방향성
-    worst = min(kpis.get("product_margin", [{"margin": 0, "name": "-"}]), key=lambda x: x["margin"])
+    worst = min(kpis.get("product_margin", []), key=lambda x: x["margin"], default=None)
+    product_summary = (
+        f"수익률 최하위 제품은 '{worst['name']}'({worst['margin']}%)입니다."
+        if worst else "최근 3개월 제품별 수익률을 계산할 자료가 없습니다."
+    )
     d_title = "원가 구조와 제품 믹스 중심의 방향성 검토"
     d_sum = (
         f"원자재 비용 비중 {kpis['raw_material_ratio']}%, 인건비 비중 {kpis['labor_ratio']}%입니다. "
-        f"수익률 최하위 제품은 '{worst['name']}'({worst['margin']}%)입니다."
+        + product_summary
     )
     d_sug = (
-        "원자재 장기공급계약 비중 확대, 최하위 수익률 제품의 단가·원가 재검토, "
-        "수출 비중이 높은 만큼 환헤지 정책 수립을 검토하세요."
+        "원자재 장기공급계약 비중 확대와 환헤지 정책을 검토하세요. "
+        + ("수익률 최하위 제품의 단가와 원가를 재검토하세요." if worst else "제품별 실적을 등록하면 수익률을 비교할 수 있습니다.")
     )
     created.append(_mk_analysis(
         db, company_id, "direction", d_title, d_sum, basis, src,
