@@ -1,4 +1,4 @@
-"""등록된 실적을 숫자와 문자 형식을 유지해 Excel로 작성한다."""
+"""실적과 업로드 검증 결과를 숫자와 문자 형식을 유지해 Excel로 작성한다."""
 
 from collections.abc import Iterable
 from datetime import datetime
@@ -9,6 +9,8 @@ from openpyxl.cell import WriteOnlyCell
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
+
+XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 def _value_cell(sheet, value, number_format: str | None):
@@ -28,7 +30,8 @@ def _value_cell(sheet, value, number_format: str | None):
     return cell
 
 
-def financial_workbook(title: str, columns: list[tuple[str, str | None]], rows: Iterable[tuple]) -> BytesIO:
+def financial_workbook(title: str, columns: list[tuple[str, str | None]], rows: Iterable[tuple], *,
+                       column_widths: dict[str, int] | None = None) -> BytesIO:
     workbook = Workbook(write_only=True)
     sheet = workbook.create_sheet(title)
     sheet.freeze_panes = "A2"
@@ -40,7 +43,8 @@ def financial_workbook(title: str, columns: list[tuple[str, str | None]], rows: 
         cell.font = header_font
         cell.fill = header_fill
         header.append(cell)
-        sheet.column_dimensions[get_column_letter(position)].width = max(18, len(label) * 2 + 3)
+        default_width = max(18, len(label) * 2 + 3)
+        sheet.column_dimensions[get_column_letter(position)].width = (column_widths or {}).get(label, default_width)
     sheet.append(header)
 
     row_count = 1

@@ -6,7 +6,7 @@ import json
 import math
 import re
 from datetime import date, timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import quote
 
 import pandas as pd
@@ -26,7 +26,7 @@ from ..schemas import (
     CustomerMonthlyIn, MaterialPurchaseIn, MonthlyFinancialIn, ProductMonthlyIn,
 )
 from ..services.financial_assistant import build_answer, question_month
-from ..services.financial_export import financial_workbook
+from ..services.financial_export import XLSX_MEDIA_TYPE, financial_workbook
 from ..services.financial_pdf import PDF_FIELDS, extract_financial_pdf
 
 KIND_SCHEMA = {
@@ -535,7 +535,7 @@ def download_template(data_kind: str = "financial_monthly"):
         examples.rename(columns=TEMPLATE_HEADERS).to_excel(w, index=False, sheet_name="데모 입력 예시")
     buf.seek(0)
     return StreamingResponse(
-        buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        buf, media_type=XLSX_MEDIA_TYPE,
         headers={"Content-Disposition": "attachment; filename=dayribbon_upload_template.xlsx"})
 
 
@@ -572,7 +572,7 @@ def export_records(month: str, data_kind: str, user: User = Depends(get_current_
     filename = quote(f"{month}_{label.replace(' ', '')}.xlsx")
     return StreamingResponse(
         financial_workbook(label, columns, record_values()),
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        media_type=XLSX_MEDIA_TYPE,
         headers={
             "Content-Disposition": f"attachment; filename=dayribbon_{month}_{data_kind}.xlsx; filename*=UTF-8''{filename}",
             "Cache-Control": "private, no-store",
@@ -786,6 +786,14 @@ def _restore_plan(db: Session, company_id: int, change_id: int, *, for_update: b
             "fields": changes, "preview_token": token}, values, current
 
 
+def _upload_row_error(row_number: int, kind: str, values: dict, fields: list) -> dict:
+    name_field = KIND_UNIQ.get(kind)
+    month = values.get("month")
+    name = values.get(name_field) if name_field else KIND_LABEL[kind]
+    return {"row": row_number, "month": str(month)[:32] if month is not None else None,
+            "name": str(name)[:200] if name is not None else None, "fields": fields}
+
+
 def _prepare_df(df: pd.DataFrame, data_kind: str) -> tuple[list, list, list, int]:
     """파일의 행을 검증하고 등록에 사용할 필드만 반환한다."""
     field_names = list(KIND_SCHEMA[data_kind].model_fields)
@@ -827,7 +835,7 @@ def _prepare_df(df: pd.DataFrame, data_kind: str) -> tuple[list, list, list, int
         if row_number in wide_rows:
             problems.append({"field": "열 개수", "message": "제목보다 많은 값이 있습니다. 쉼표로 구분된 금액은 따옴표로 감싸세요."})
         if problems:
-            errors.append({"row": row_number, "fields": problems})
+            errors.append(_upload_row_error(row_number, data_kind, raw_values, problems))
             continue
 
         key = _record_key(data_kind, values)
@@ -836,9 +844,9 @@ def _prepare_df(df: pd.DataFrame, data_kind: str) -> tuple[list, list, list, int
             if first_values == values:
                 duplicates += 1
             else:
-                errors.append({"row": row_number, "fields": [{
+                errors.append(_upload_row_error(row_number, data_kind, values, [{
                     "field": key_field, "message": f"{first_number}행과 식별값이 같지만 내용이 다릅니다.",
-                }]})
+                }]))
             continue
         seen[key] = (row_number, values)
         parsed.append((row_number, values))
@@ -874,9 +882,9 @@ def _inspect_upload(db: Session, company_id: int, kind: str, df: pd.DataFrame,
         month = values["month"]
         key = _record_key(kind, values)
         if key in ambiguous:
-            errors.append({"row": row_number, "fields": [{
+            errors.append(_upload_row_error(row_number, kind, values, [{
                 "field": name or "month", "message": "기존 데이터에 같은 식별값이 여러 건 있습니다.",
-            }]})
+            }]))
             continue
         existing = current.get(key)
         before = {field: getattr(existing, field) for field in values} if existing else None
@@ -925,13 +933,31 @@ def _upload_kind(query_kind: str | None, form_kind: str | None) -> str:
 
 @router.post("/upload/preview")
 def upload_preview(file: UploadFile = File(...), data_kind: str | None = None,
+                   result_format: Annotated[Literal["json", "xlsx"], Query(alias="format")] = "json",
                    form_kind: str | None = Form(None, alias="data_kind"),
                    pdf_values: str | None = Form(None, max_length=1024),
                    user: User = Depends(require_write), db: Session = Depends(get_db)):
-    """등록할 행과 기존 값의 변경 내용을 저장 전에 표시한다."""
+    """저장 전에 등록 대상을 검증하고 요청 시 오류 목록을 Excel로 반환한다."""
     kind = _upload_kind(data_kind, form_kind)
     df, digest, pdf = _read_upload(file, kind, pdf_values)
     preview, _ = _inspect_upload(db, user.company_id, kind, df, digest)
+    if result_format == "xlsx":
+        if pdf and pdf["blocked_reason"]:
+            raise HTTPException(400, pdf["blocked_reason"])
+        if not preview["errors"]:
+            raise HTTPException(400, "내려받을 업로드 오류가 없습니다.")
+        headings = ["원본 쪽" if pdf else "원본 행", "기준 월", "대상", "항목", "오류 이유"]
+        rows = (
+            (item["row"], item["month"], item["name"], TEMPLATE_HEADERS.get(issue["field"], issue["field"]), issue["message"])
+            for item in preview["errors"] for issue in item["fields"]
+        )
+        return StreamingResponse(
+            financial_workbook("업로드 오류", [(label, None) for label in headings], rows,
+                               column_widths={"대상": 32, "오류 이유": 68}),
+            media_type=XLSX_MEDIA_TYPE,
+            headers={"Content-Disposition": "attachment; filename=dayribbon_upload_errors.xlsx",
+                     "Cache-Control": "private, no-store"},
+        )
     if pdf is not None:
         preview["pdf"] = pdf
         if pdf["blocked_reason"]:

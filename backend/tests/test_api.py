@@ -324,6 +324,63 @@ def test_upload_counts_physical_rows_and_rejects_invalid_amounts_atomically(clie
     assert row["revenue"] == 0
 
 
+@pytest.mark.parametrize("extension", ["csv", "xlsx"])
+def test_upload_error_excel_includes_all_source_rows_without_saving(client, owner_headers, viewer_headers, extension):
+    import csv
+
+    from openpyxl import Workbook, load_workbook
+
+    month = "2085-08"
+    # Excel 수식처럼 보이는 품목명은 내려받은 문서에서도 문자여야 한다.
+    source = [
+        ["월", "제품명", "매출", "원가"],
+        [month, "정상 제품", 300, 200],
+        [month, "=1+2", "오류", "오류"],
+        *[[month, f"제품 {number:02d}", "오류", 10] for number in range(2, 26)],
+    ]
+    if extension == "csv":
+        stream = io.StringIO()
+        csv.writer(stream).writerows(source)
+        content = stream.getvalue().encode("cp949")
+    else:
+        workbook = Workbook()
+        sheet = workbook.active
+        for row in source:
+            sheet.append(row)
+        sheet["B3"].data_type = "s"
+        stream = io.BytesIO()
+        workbook.save(stream)
+        workbook.close()
+        content = stream.getvalue()
+
+    filename = f"error-report-source.{extension}"
+    files = {"file": (filename, content, "application/octet-stream")}
+    path = "/api/financial/upload/preview"
+    form = {"data_kind": "product_monthly"}
+    validation = client.post(path, headers=owner_headers, data=form, files=files)
+    assert validation.status_code == 200, validation.text
+    assert validation.json()["error_count"] == 25
+    assert not validation.json()["can_confirm"]
+    download = client.post(path, params={"format": "xlsx"}, headers=owner_headers, data=form, files=files)
+    assert download.status_code == 200, download.text
+    assert download.headers["content-type"].endswith("spreadsheetml.sheet")
+    with io.BytesIO(download.content) as stream:
+        workbook = load_workbook(stream)
+        sheet = workbook["업로드 오류"]
+        assert [cell.value for cell in sheet[1]] == ["원본 행", "기준 월", "대상", "항목", "오류 이유"]
+        assert [cell.value for cell in sheet[2]][:4] == [3, month, "=1+2", "매출액 (원)"]
+        assert sheet["C2"].data_type == "s"
+        assert sheet["A3"].value == 3 and sheet["D3"].value == "원가 (원)"
+        assert sheet.max_row == 27 and sheet["A27"].value == 27
+        assert sheet["E27"].value == "유한한 숫자를 입력하세요."
+        workbook.close()
+    assert client.post(path, params={"format": "xlsx"}, headers=viewer_headers, data=form, files=files).status_code == 403
+    rows = client.get("/api/financial/records/product_monthly", headers=owner_headers, params={"month": month})
+    assert rows.json() == []
+    uploads = client.get("/api/financial/uploads", headers=owner_headers).json()
+    assert all(record["filename"] != filename for record in uploads)
+
+
 @pytest.mark.parametrize(("kind", "identity", "amounts"), [
     ("product_monthly", "product_name", {"revenue": 2, "cost": 1}),
     ("customer_monthly", "customer_name", {"revenue": 2}),

@@ -305,7 +305,7 @@ function UploadResults({ result, canWrite, busy, heading, onClose, onLoadMore, o
 
 function PdfAmounts({ pdf, edits, errors, disabled, onEdit, children }) {
   const { fields, page, period, unit, month, blocked_reason: blockedReason } = pdf
-  const fieldInfo = KINDS.financial_monthly.fields.filter(([field]) => PDF_FIELDS.includes(field))
+  const fieldInfo = KINDS.financial_monthly.fields.filter(([field]) => PDF_FIELDS.includes(field) && (!blockedReason || fields[field]))
   return (
     <Card className="p-4 sm:p-5">
       <SectionTitle>PDF 추출 결과</SectionTitle>
@@ -314,6 +314,7 @@ function PdfAmounts({ pdf, edits, errors, disabled, onEdit, children }) {
         {month && ' · 기준 월 ' + month}
       </p>
       {blockedReason && <p role="alert" className="mt-2 text-sm text-amber-800">{blockedReason}</p>}
+      {blockedReason && fieldInfo.length > 0 && <p className="mt-2 text-xs text-slate-600">원본에서 확인한 참고 금액입니다.</p>}
       {!blockedReason && <p className="mt-2 text-xs text-slate-600">원본과 대조해 금액을 확인하세요. 수정하는 경우 원 단위로 입력하세요.</p>}
       <div className="mt-3 grid gap-3 sm:grid-cols-2">
         {fieldInfo.map(([field, label, , required]) => {
@@ -341,7 +342,7 @@ function PdfAmounts({ pdf, edits, errors, disabled, onEdit, children }) {
   )
 }
 
-function UploadPreview({ preview }) {
+function UploadPreview({ preview, busy, onDownloadErrors }) {
   const { data_kind: kind, errors, changes, columns } = preview
   const rowUnit = preview.pdf ? '쪽' : '행'
   const [errorPage, setErrorPage] = useState(0)
@@ -375,7 +376,12 @@ function UploadPreview({ preview }) {
         {preview.warnings.map(warning => <p key={warning} className="mt-2 text-xs text-amber-800">{warning}</p>)}
         {errors.length > 0 && (
           <div role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">
-            <p className="font-semibold">{preview.pdf ? 'PDF 추출 결과에서 오류를 확인한 후 다시 검증하세요.' : '아래 오류를 수정한 파일을 다시 선택하세요.'}</p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="font-semibold">{preview.pdf ? 'PDF 추출 결과에서 오류를 확인한 후 다시 검증하세요.' : '아래 오류를 수정한 파일을 다시 선택하세요.'}</p>
+              <button type="button" className={SECONDARY} disabled={Boolean(busy)} onClick={onDownloadErrors}>
+                {busy === 'upload-errors' ? 'Excel 준비 중…' : '오류 목록 Excel 다운로드'}
+              </button>
+            </div>
             <ul className="mt-2 max-h-44 list-disc space-y-1 overflow-y-auto pl-5">
               {errors.slice(firstError, lastError).map(({ row, fields }) => (
                 <li key={row}>{row}{rowUnit} · {fields.map(({ field, message }) => fieldLabel(kind, field) + ' ' + message).join(' / ')}</li>
@@ -383,9 +389,9 @@ function UploadPreview({ preview }) {
             </ul>
             {errors.length > pageSize && (
               <div className="mt-3 flex items-center gap-2 text-xs">
-                <button type="button" className={SECONDARY} disabled={!errorPage} onClick={() => setErrorPage(errorPage - 1)}>이전 오류</button>
+                <button type="button" className={SECONDARY} disabled={Boolean(busy) || !errorPage} onClick={() => setErrorPage(errorPage - 1)}>이전 오류</button>
                 <span aria-live="polite">{firstError + 1}–{lastError} / {errors.length}행</span>
-                <button type="button" className={SECONDARY} disabled={lastError === errors.length} onClick={() => setErrorPage(errorPage + 1)}>다음 오류</button>
+                <button type="button" className={SECONDARY} disabled={Boolean(busy) || lastError === errors.length} onClick={() => setErrorPage(errorPage + 1)}>다음 오류</button>
               </div>
             )}
           </div>
@@ -769,6 +775,10 @@ export default function InternalData() {
     const blob = await api('/api/financial/template?data_kind=' + encodeURIComponent(kind))
     saveExcel(blob, 'dayribbon_' + kind + '.xlsx')
   })
+  const downloadUploadErrors = () => perform('upload-errors', async () => {
+    const blob = await uploadFinancialFile(file, kind, null, isPdf ? pdfEdits : null, { output: 'xlsx' })
+    saveExcel(blob, file.name.replace(/\.[^.]+$/, '') + '_오류목록.xlsx')
+  })
   const downloadRecords = () => perform('export', async () => {
     const params = new URLSearchParams({ month, data_kind: kind })
     const blob = await api('/api/financial/export?' + params)
@@ -1016,7 +1026,7 @@ export default function InternalData() {
             </PdfAmounts>
           )}
           {preview && !pdfNeedsValidation && !preview.pdf?.blocked_reason && (
-            <UploadPreview key={preview.filename + preview.preview_token} preview={preview} />
+            <UploadPreview key={preview.filename + preview.preview_token} preview={preview} busy={busy} onDownloadErrors={downloadUploadErrors} />
           )}
           {canConfirmUpload && (
             <Card className="flex flex-wrap items-center justify-between gap-3 border-brand-200 bg-brand-50 p-4 sm:p-5">

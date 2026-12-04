@@ -49,13 +49,14 @@ export async function api(path, { method = 'GET', body, formData } = {}) {
   return res.json()
 }
 
-export function uploadFinancialFile(file, kind, previewToken = null, pdfEdits = null) {
+export function uploadFinancialFile(file, kind, previewToken = null, pdfEdits = null, { output = 'json' } = {}) {
   const formData = new FormData()
   formData.append('file', file)
   formData.append('data_kind', kind)
   if (previewToken) formData.append('preview_token', previewToken)
   if (pdfEdits) formData.append('pdf_values', JSON.stringify(pdfEdits))
-  return api('/api/financial/upload' + (previewToken ? '' : '/preview'), { method: 'POST', formData })
+  const path = previewToken ? '/api/financial/upload' : '/api/financial/upload/preview' + (output === 'xlsx' ? '?format=xlsx' : '')
+  return api(path, { method: 'POST', formData })
 }
 
 export function fmtWon(v) {

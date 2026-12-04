@@ -1,8 +1,10 @@
+import io
 import json
 from datetime import date
 
 import pytest
 from fpdf import FPDF
+from openpyxl import load_workbook
 from pypdf import PageObject
 
 from app.services.financial_pdf import _period
@@ -72,6 +74,13 @@ def test_pdf_blocks_other_periods_unknown_units_and_unrelated_upload_kinds(clien
     preview = client.post(UPLOAD + "/preview", headers=owner_headers, files=files).json()
     assert preview["pdf"]["ambiguous_fields"] == ["revenue"]
     assert not preview["can_confirm"]
+    report = client.post(UPLOAD + "/preview", params={"format": "xlsx"}, headers=owner_headers, files=files)
+    assert report.status_code == 200, report.text
+    workbook = load_workbook(io.BytesIO(report.content))
+    assert workbook.active["A1"].value == "원본 쪽"
+    assert workbook.active["A2"].value == 1
+    assert workbook.active["D2"].value == "매출액 (원)"
+    workbook.close()
     revised = client.post(UPLOAD + "/preview", headers=owner_headers, files=files,
                           data={"pdf_values": '{"revenue":"1234000"}'}).json()
     assert revised["can_confirm"]
@@ -94,6 +103,31 @@ def test_pdf_preview_reads_korean_text_with_embedded_nulls(client, owner_headers
     assert preview["pdf"]["period"] == "2096년 3월"
     assert preview["pdf"]["unit"] == "천원"
     assert preview["preview"] == [{"month": "2096-03", "revenue": 2500000, "operating_profit": -10000}]
+
+
+def test_standard_annual_pdf_previews_amounts_without_allowing_registration(client, owner_headers, statement_file, monkeypatch):
+    extracted = "\n".join([
+        "2096년 01월 01일 부터   법인명 예시 기업",
+        "표준손익계산서",
+        "2096년 12월 31일 까지   (일반법인용)",
+        "(단위 : 원)",
+        "계 정 과 목  코드  금 액    계 정 과 목  코드  금 액",
+        "I.매출액  001  12,345,678  99.유형자산처분손실  100  42",
+        "Ⅴ.영업손익  129  -234,567",
+    ])
+    monkeypatch.setattr(PageObject, "extract_text", lambda *args, **kwargs: extracted)
+    files = statement_file("2096년 연간")
+    response = client.post(UPLOAD + "/preview", headers=owner_headers, files=files)
+    assert response.status_code == 200, response.text
+    preview = response.json()
+    assert preview["pdf"]["fields"] == {
+        "revenue": {"page": 1, "value": "12345678", "original": "12,345,678"},
+        "operating_profit": {"page": 1, "value": "-234567", "original": "-234,567"},
+    }
+    assert preview["pdf"]["month"] is None
+    assert preview["pdf"]["blocked_reason"]
+    assert not preview["can_confirm"] and preview["preview_token"] is None
+    assert client.post(UPLOAD, headers=owner_headers, files=files).status_code == 400
 
 
 @pytest.mark.parametrize(("period", "month"), [

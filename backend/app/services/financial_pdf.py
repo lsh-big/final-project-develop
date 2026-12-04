@@ -24,6 +24,12 @@ ITEM = re.compile(
 )
 NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d{1,25})(?:\.\d{1,6})?"
 AMOUNT = re.compile(rf"(?:[+\-△▲]?\s*{NUMBER}|\(\s*{NUMBER}\s*\))")
+STANDARD_TITLE = re.compile(r"표준\s*손\s*익\s*계\s*산\s*서")
+STANDARD_COLUMNS = re.compile(r"(?:계\s*정\s*과\s*목\s*코드\s*금\s*액\s*){2}")
+STANDARD_ITEM = re.compile(
+    rf"^(?:[IVX]+|\d+)[.)]\s*(?P<label>매출액|영업손익)\s+\d{{3}}\s+(?P<amount>{AMOUNT.pattern})"
+    r"(?=\s+(?:[IVX]+|\d+)[.)]\s*\D|$)"
+)
 UNITS = {"원": 1, "천원": 1_000, "만원": 10_000, "백만원": 1_000_000, "억원": 100_000_000}
 DATE = r"(?<!\d)(\d{4})\s*(?:년\s*|[./-]\s*)(1[0-2]|0?[1-9])(?!\d)"
 DAY = re.compile(DATE + r"\s*(?:월\s*|[./-]\s*)(3[01]|[12]\d|0?[1-9])(?!\d)\s*일?")
@@ -69,15 +75,26 @@ def _statement(lines: list[str], page: int) -> dict:
     unit = next(iter(units)) if len(units) == 1 else None
     fields, ambiguous, seen = {}, set(), set()
     comparative = any(COMPARISON.search(line) for line in headers)
-    for _, match in items:
-        field = next(field for field in PDF_FIELDS if match[field] is not None)
-        raw = match["amount"].strip()
+    amount_rows = [
+        (field, match[field], match["amount"])
+        for _, match in items for field in PDF_FIELDS if match[field] is not None
+    ]
+    if month is None and any(STANDARD_TITLE.fullmatch(line) for line in headers) and any(
+        STANDARD_COLUMNS.fullmatch(line) for line in headers
+    ):
+        # 표준 서식은 왼쪽 계정의 코드와 금액 뒤에 오른쪽 계정이 이어질 수 있다.
+        amount_rows = [
+            ("revenue" if match["label"] == "매출액" else "operating_profit", match["label"], match["amount"])
+            for line in lines if (match := STANDARD_ITEM.match(line))
+        ]
+    for field, label, amount in amount_rows:
+        raw = amount.strip()
         if comparative or field in seen or len(raw) > 40 or not AMOUNT.fullmatch(raw):
             ambiguous.add(field)
             fields.pop(field, None)
         elif unit in UNITS:
             value = Decimal(re.sub(r"[\s,()△▲]", "", raw))
-            if raw.startswith(("(", "△", "▲")) or match[field] == "영업손실":
+            if raw.startswith(("(", "△", "▲")) or label == "영업손실":
                 value = -abs(value)
             fields[field] = {"value": format(value * UNITS[unit], "f"), "page": page, "original": raw}
         seen.add(field)
