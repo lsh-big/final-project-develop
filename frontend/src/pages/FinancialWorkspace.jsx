@@ -21,6 +21,11 @@ const RECONCILIATION_STATUS = {
   matched: '합계 일치', mismatch: '합계 불일치', unconfirmed: '범위 미확인',
   missing: '자료 부족', ambiguous: '월별 재무 중복',
 }
+const HEATMAP_STATUS = {
+  ready: { mark: '✓', label: '등록·일치', tone: 'green', style: 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100' },
+  review: { mark: '!', label: '확인 필요', tone: 'amber', style: 'bg-amber-50 text-amber-800 hover:bg-amber-100' },
+  missing: { mark: '−', label: '미등록·자료 부족', tone: 'slate', style: 'bg-slate-100 text-slate-700 hover:bg-slate-200' },
+}
 
 function addDays(value, days) {
   const date = new Date(value + 'T00:00:00Z')
@@ -39,9 +44,10 @@ function amount(value, currency) {
   return currency + ' ' + decimal(value)
 }
 
-function Table({ columns, children }) {
+function Table({ columns, children, scrollLabel }) {
   return (
-    <div className="overflow-x-auto">
+    <div className="overflow-x-auto focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand-600"
+      role={scrollLabel ? 'region' : undefined} aria-label={scrollLabel} tabIndex={scrollLabel ? 0 : undefined}>
       <table className="w-full text-left text-sm">
         <thead className="bg-slate-50 text-xs text-slate-600">
           <tr>{columns.map(label => <th key={label} scope="col" className={CELL + ' font-medium'}>{label}</th>)}</tr>
@@ -309,7 +315,162 @@ export function WorkspaceRecords({ mode, canWrite }) {
   )
 }
 
-export function MonthlyClosing({ month, canWrite }) {
+function comparisonLabel({ status, difference }) {
+  const label = RECONCILIATION_STATUS[status]
+  return status === 'mismatch' ? label + ' · ' + Math.abs(difference).toLocaleString('ko-KR') + '원 차이' : label
+}
+
+function closingHeatmapCell(kind, item) {
+  if (kind === 'reconciliation') {
+    const status = item.status === 'matched' ? 'ready' : item.status === 'missing' ? 'missing' : 'review'
+    return { ...HEATMAP_STATUS[status], detail: comparisonLabel(item) }
+  }
+  const status = !item.count ? 'missing' : item.needs_review ? 'review' : 'ready'
+  const detail = item.count ? item.count.toLocaleString('ko-KR') + '건 등록' : '미등록'
+  return { ...HEATMAP_STATUS[status], detail: detail + (item.needs_review ? ' · 확인 필요' : '') }
+}
+
+function ClosingHeatmap({ items, selectedMonth, onNavigate }) {
+  return (
+    <section className="border-b border-slate-200 px-4 pb-4 sm:px-5" aria-labelledby="closing-heatmap-title">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+        <h4 id="closing-heatmap-title" className="text-sm font-semibold text-slate-800">월별 상태 히트맵</h4>
+        <ul aria-label="상태 범례" className="flex flex-wrap gap-1.5">
+          {Object.values(HEATMAP_STATUS).map(({ mark, label, tone }) => (
+            <li key={label}><Badge tone={tone}>{mark} {label}</Badge></li>
+          ))}
+          <li><Badge tone="purple">↻ 마감 후 변경</Badge></li>
+        </ul>
+      </div>
+      <div role="region" aria-labelledby="closing-heatmap-title" tabIndex={0}
+        className="overflow-x-auto scroll-pl-28 rounded focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand-600">
+        <table className="w-full border-separate border-spacing-0 text-sm">
+          <thead>
+            <tr>
+              <th scope="col" className="sticky left-0 z-10 bg-white py-2 pr-3 text-left text-xs font-medium text-slate-600">자료</th>
+              {items.map(({ month }) => (
+                <th key={month} scope="col" aria-label={month} aria-current={month === selectedMonth ? 'true' : undefined}
+                  className={'px-1 py-2 text-xs tabular-nums ' + (month === selectedMonth
+                    ? 'font-semibold text-brand-700' : 'font-medium text-slate-600')}>
+                  {month.slice(2).replace('-', '.')}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {Object.entries(CHECK_LABELS).map(([kind, label]) => {
+              const title = kind === 'reconciliation' ? '매출 기록 비교' : label
+              return (
+                <tr key={kind}>
+                  <th scope="row" className="sticky left-0 z-10 whitespace-nowrap bg-white pr-3 text-left text-xs font-medium text-slate-700">
+                    {title}
+                  </th>
+                  {items.map(({ month, checklist, changed_items: changes }) => {
+                    const cell = closingHeatmapCell(kind, checklist[kind])
+                    const changed = changes.includes(kind)
+                    const description = month + ' ' + title + ' · ' + cell.detail + (changed ? ' · 마감 후 변경' : '')
+                    return (
+                      <td key={month} className="p-0.5">
+                        <button type="button" aria-label={description} title={description}
+                          onClick={() => onNavigate(month, kind)}
+                          className={'flex h-11 w-full min-w-11 items-center justify-center gap-0.5 rounded-md font-semibold '
+                            + 'focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand-600 ' + cell.style}>
+                          <span aria-hidden="true">{cell.mark}</span>
+                          {changed && <span aria-hidden="true" className="text-violet-800">↻</span>}
+                        </button>
+                      </td>
+                    )
+                  })}
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  )
+}
+
+export function ClosingOverview({ selectedMonth, revision, onNavigate }) {
+  const [items, setItems] = useState(null)
+  const [error, setError] = useState('')
+  const [retry, setRetry] = useState(0)
+  const kinds = Object.keys(CHECK_LABELS).filter(key => key !== 'reconciliation')
+  const link = 'rounded text-left font-medium text-brand-700 underline underline-offset-2 hover:text-brand-900'
+
+  useEffect(() => {
+    let active = true
+    setError('')
+    api(BASE + '/closing')
+      .then(data => { if (active) setItems(data.items) })
+      .catch(issue => { if (active) setError(issue.message) })
+    return () => { active = false }
+  }, [revision, retry])
+
+  return (
+    <Card className="overflow-hidden">
+      <div className="p-4 sm:p-5">
+        <SectionTitle>최근 12개월 마감 현황</SectionTitle>
+        <p className="text-sm text-slate-600">히트맵의 칸을 누르면 관련 자료를 열고, 상세 표의 기준 월을 누르면 마감 상세로 이동합니다.</p>
+        <p className="mt-1 text-xs text-slate-600 md:hidden">좌우로 밀어 나머지 월을 확인하세요.</p>
+        {error && (
+          <div className="mt-3 space-y-2">
+            <ErrorBox error={error} />
+            <button type="button" className={BUTTON} onClick={() => setRetry(value => value + 1)}>다시 조회</button>
+          </div>
+        )}
+      </div>
+      {!error && items && <ClosingHeatmap items={items} selectedMonth={selectedMonth} onNavigate={onNavigate} />}
+      {!error && (items === null ? <Loading /> : (
+        <Table scrollLabel="최근 12개월 마감 현황" columns={[
+          '기준 월', '마감 상태', ...kinds.map(kind => CHECK_LABELS[kind]), '매출 기록 비교', '마감 후 변경',
+        ]}>
+          {items.map(({ month, status, checklist, changed_items: changes }) => {
+            const [label, tone] = CLOSE_STATUSES[status]
+            const comparison = checklist.reconciliation.status
+            const comparisonText = comparisonLabel(checklist.reconciliation)
+            return (
+              <tr key={month} className={month === selectedMonth ? 'bg-brand-50/60' : undefined}>
+                <th scope="row" className={CELL}>
+                  <button type="button" className={link} aria-current={month === selectedMonth ? 'true' : undefined}
+                    aria-label={month + ' 마감 상세'} onClick={() => onNavigate(month, 'closing')}>{month}</button>
+                </th>
+                <td className={CELL}><Badge tone={tone}>{label}</Badge></td>
+                {kinds.map(kind => {
+                  const { count, needs_review: needsReview } = checklist[kind]
+                  const issue = !count || needsReview
+                  const text = !count ? '미등록' : needsReview ? '확인 필요' : count.toLocaleString('ko-KR') + '건 등록'
+                  return (
+                    <td key={kind} className={CELL}>
+                      {issue ? (
+                        <button type="button" className={link} aria-label={month + ' ' + CHECK_LABELS[kind] + ' ' + text}
+                          onClick={() => onNavigate(month, kind)}>{text}</button>
+                      ) : <span className="text-slate-700">{text}</span>}
+                    </td>
+                  )
+                })}
+                <td className={CELL}>
+                  {comparison === 'matched' ? <Badge tone="green">{comparisonText}</Badge> : (
+                    <button type="button" className={link}
+                      aria-label={month + ' 매출 기록 비교 ' + comparisonText}
+                      onClick={() => onNavigate(month, 'reconciliation')}>{comparisonText}</button>
+                  )}
+                </td>
+                <td className={CELL + ' whitespace-normal'}>
+                  {changes.length ? <button type="button" className={link}
+                    aria-label={month + ' 마감 후 변경 확인'}
+                    onClick={() => onNavigate(month, 'closing')}>{changes.map(key => CHECK_LABELS[key]).join(' · ')}</button> : '—'}
+                </td>
+              </tr>
+            )
+          })}
+        </Table>
+      ))}
+    </Card>
+  )
+}
+
+export function MonthlyClosing({ month, canWrite, onRefresh }) {
   const [state, setState] = useState(null)
   const [note, setNote] = useState('')
   const [error, setError] = useState('')
@@ -335,6 +496,7 @@ export function MonthlyClosing({ month, canWrite }) {
       setError(issue.message)
       setRefresh(value => value + 1)
     } finally {
+      onRefresh()
       setBusy(false)
     }
   }
@@ -351,6 +513,7 @@ export function MonthlyClosing({ month, canWrite }) {
               <button type="button" className={BUTTON} disabled={busy} onClick={() => {
                 setError('')
                 setRefresh(value => value + 1)
+                onRefresh()
               }}>최신 상태 확인</button>
             </div>
           }>{month} 월별 마감</SectionTitle>

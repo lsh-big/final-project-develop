@@ -3,7 +3,7 @@
 import hashlib
 import json
 from collections import defaultdict
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Annotated, Literal
 
@@ -15,7 +15,10 @@ from sqlalchemy.orm import Session
 from ..database import get_db
 from ..deps import audit, get_current_user, require_write
 from ..models import AuditLog, FXSettlement, InternalDataChange, LoanBalance, MonthlyClose, User
-from .financial import KIND_LABEL, _lock_registrations, month_summary
+from ..utils import month_range
+from .financial import (
+    KIND_LABEL, _customer_reconciliations, _lock_registrations, _monthly_registration_checks, _validate_month,
+)
 
 router = APIRouter(prefix="/api/financial/workspace", tags=["financial-workspace"])
 
@@ -229,27 +232,43 @@ def delete_loan(record_id: int, user: User = Depends(require_write), db: Session
     return _delete_record(db, user, LoanBalance, record_id, "LOAN_BALANCE_DELETE")
 
 
-def _closing_state(db: Session, user: User, month: str) -> dict:
-    summary = month_summary(month, user, db)
-    versions = dict(db.query(InternalDataChange.data_kind, func.max(InternalDataChange.id)).filter_by(
-        company_id=user.company_id, month=month,
-    ).group_by(InternalDataChange.data_kind).all())
-    checklist = {
-        kind: {"count": summary[kind]["count"], "needs_review": summary[kind]["needs_review"],
-               "last_change": versions.get(kind)}
-        for kind in KIND_LABEL
+def _closing_states(db: Session, company_id: int | None, months: list[str]) -> list[dict]:
+    registration = _monthly_registration_checks(db, company_id, months)
+    reconciliations = _customer_reconciliations(db, company_id, months)
+    versions = {
+        (month, kind): change_id
+        for month, kind, change_id in db.query(
+            InternalDataChange.month, InternalDataChange.data_kind, func.max(InternalDataChange.id),
+        ).filter(
+            InternalDataChange.company_id == company_id, InternalDataChange.month.in_(months),
+        ).group_by(InternalDataChange.month, InternalDataChange.data_kind)
     }
-    checklist["reconciliation"] = {
-        **summary["reconciliation"],
-        "last_coverage_change": db.query(func.max(AuditLog.id)).filter(
-            AuditLog.company_id == user.company_id, AuditLog.action == "CUSTOMER_COVERAGE_UPDATE",
-            AuditLog.target_id == month,
-        ).scalar(),
+    coverage_versions = dict(db.query(AuditLog.target_id, func.max(AuditLog.id)).filter(
+        AuditLog.company_id == company_id, AuditLog.action == "CUSTOMER_COVERAGE_UPDATE",
+        AuditLog.target_id.in_(months),
+    ).group_by(AuditLog.target_id).all())
+    latest_ids = db.query(func.max(MonthlyClose.id)).filter(
+        MonthlyClose.company_id == company_id, MonthlyClose.month.in_(months),
+    ).group_by(MonthlyClose.month)
+    confirmations = {
+        row.month: row
+        for row in db.query(MonthlyClose).filter(MonthlyClose.id.in_(latest_ids.statement))
     }
+    states = []
+    for month in months:
+        checklist = {
+            kind: {**item, "last_change": versions.get((month, kind))}
+            for kind, item in registration[month].items()
+        }
+        checklist["reconciliation"] = {
+            **reconciliations[month], "last_coverage_change": coverage_versions.get(month),
+        }
+        states.append(_closing_snapshot(month, checklist, confirmations.get(month)))
+    return states
+
+
+def _closing_snapshot(month: str, checklist: dict, latest: MonthlyClose | None) -> dict:
     revision = hashlib.sha256(json.dumps(checklist, sort_keys=True).encode()).hexdigest()
-    latest = db.query(MonthlyClose).filter_by(company_id=user.company_id, month=month).order_by(
-        MonthlyClose.id.desc(),
-    ).first()
     changes = [key for key, value in checklist.items() if latest and latest.checklist.get(key) != value]
     issues = [key for key in KIND_LABEL if not checklist[key]["count"] or checklist[key]["needs_review"]]
     if checklist["reconciliation"]["status"] != "matched":
@@ -261,6 +280,22 @@ def _closing_state(db: Session, user: User, month: str) -> dict:
         "last_confirmation": {"by": latest.confirmed_by, "at": latest.confirmed_at.isoformat() + "Z",
                               "note": latest.note} if latest else None,
     }
+
+
+def _closing_state(db: Session, user: User, month: str) -> dict:
+    _validate_month(month)
+    return _closing_states(db, user.company_id, [month])[0]
+
+
+@router.get("/closing")
+def list_monthly_closes(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    today = datetime.now(timezone(timedelta(hours=9))).date()
+    months = list(reversed(month_range(12, end=today)))
+    states = _closing_states(db, user.company_id, months)
+    return {"items": [
+        {key: state[key] for key in ("month", "status", "checklist", "changed_items")}
+        for state in states
+    ]}
 
 
 @router.get("/closing/{month}")

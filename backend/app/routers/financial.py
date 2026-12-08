@@ -13,7 +13,7 @@ import pandas as pd
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, WithJsonSchema
-from sqlalchemy import String, func, update
+from sqlalchemy import String, case, func, update
 from sqlalchemy.orm import Session
 
 from ..database import get_db
@@ -217,15 +217,35 @@ def restore_deleted_record(change_id: int, body: RestoreConfirmation,
     return {"id": restored_id, "status": "restored"}
 
 
-def _customer_reconciliation(db: Session, company_id: int, month: str) -> dict:
-    financial = db.query(FinancialMonthly).filter_by(company_id=company_id, month=month).limit(2).all()
-    customer_total = db.query(func.sum(CustomerMonthly.revenue)).filter(
-        CustomerMonthly.company_id == company_id, CustomerMonthly.month == month).scalar()
-    monthly_total = round(financial[0].revenue) if len(financial) == 1 else None
+def _customer_reconciliations(db: Session, company_id: int | None, months: list[str]) -> dict:
+    financial = {
+        month: (count, revenue, complete)
+        for month, count, revenue, complete in db.query(
+            FinancialMonthly.month, func.count(), func.max(FinancialMonthly.revenue),
+            func.max(FinancialMonthly.customer_revenue_complete),
+        ).filter(
+            FinancialMonthly.company_id == company_id, FinancialMonthly.month.in_(months),
+        ).group_by(FinancialMonthly.month)
+    }
+    customer_totals = dict(db.query(CustomerMonthly.month, func.sum(CustomerMonthly.revenue)).filter(
+        CustomerMonthly.company_id == company_id, CustomerMonthly.month.in_(months),
+    ).group_by(CustomerMonthly.month).all())
+    return {
+        month: _reconciliation_result(*financial.get(month, (0, None, False)), customer_totals.get(month))
+        for month in months
+    }
+
+
+def _customer_reconciliation(db: Session, company_id: int | None, month: str) -> dict:
+    return _customer_reconciliations(db, company_id, [month])[month]
+
+
+def _reconciliation_result(count: int, revenue: float | None, complete: bool, customer_total: float | None) -> dict:
+    monthly_total = round(revenue) if count == 1 else None
     customer_total = round(customer_total) if customer_total is not None else None
-    complete = len(financial) == 1 and financial[0].customer_revenue_complete
+    complete = count == 1 and bool(complete)
     difference = monthly_total - customer_total if monthly_total is not None and customer_total is not None else None
-    if len(financial) > 1:
+    if count > 1:
         status = "ambiguous"
     elif difference is None:
         status = "missing"
@@ -292,20 +312,35 @@ def set_customer_coverage(month: str, body: CustomerCoverage, user: User = Depen
     return _customer_reconciliation(db, user.company_id, month)
 
 
+def _monthly_registration_checks(db: Session, company_id: int | None, months: list[str]) -> dict:
+    result = {month: {} for month in months}
+    for kind, model in KIND_MODELS.items():
+        name = KIND_UNIQ.get(kind)
+        count = func.count()
+        needs_review = count > 1 if name is None else func.max(case(
+            (func.lower(func.trim(getattr(model, name))).in_(("", "nan")), 1), else_=0,
+        ))
+        rows = {
+            month: {"count": total, "needs_review": bool(review)}
+            for month, total, review in db.query(model.month, count, needs_review).filter(
+                model.company_id == company_id, model.month.in_(months),
+            ).group_by(model.month)
+        }
+        for month in months:
+            result[month][kind] = rows.get(month, {"count": 0, "needs_review": False})
+    return result
+
+
 @router.get("/summary")
 def month_summary(month: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     _validate_month(month)
-    result = {}
+    result = _monthly_registration_checks(db, user.company_id, [month])[month]
     for kind, model in KIND_MODELS.items():
         query = db.query(model).filter(model.company_id == user.company_id, model.month == month)
-        count = query.count()
         latest = query.filter(model.registered_at.is_not(None)).order_by(
             model.registered_at.desc(), model.id.desc()).first()
-        name = KIND_UNIQ.get(kind)
-        invalid = query.filter(func.lower(func.trim(getattr(model, name))).in_(("", "nan"))).count() if name else 0
-        if kind == "financial_monthly":
-            invalid = max(0, count - 1)
-        result[kind] = {"count": count, "needs_review": bool(invalid), **(_registration(latest) if latest else {})}
+        if latest:
+            result[kind].update(_registration(latest))
     result["reconciliation"] = _customer_reconciliation(db, user.company_id, month)
     return result
 

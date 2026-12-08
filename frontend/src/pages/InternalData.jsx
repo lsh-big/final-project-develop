@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { api, fmtNum, fmtWon, uploadFinancialFile } from '../api'
 import { useAuth } from '../auth'
 import { Badge, Card, EmptyState, ErrorBox, Loading, SectionTitle } from '../components/ui'
-import { MonthlyClosing, WorkspaceRecords } from './FinancialWorkspace'
+import { ClosingOverview, MonthlyClosing, WorkspaceRecords } from './FinancialWorkspace'
 import FinancialAssistant from './FinancialAssistant'
 import RevenueComparison from './RevenueComparison'
 
@@ -119,10 +119,13 @@ function RecordsPagination({ result, position, busy, onPageChange, children }) {
   )
 }
 
-function CustomerReconciliation({ data, canWrite, busy, onCoverageChange, onViewData, onRegisterMissing, assistantOpen, onToggleAssistant }) {
+function CustomerReconciliation({ data, canWrite, busy, onCoverageChange, onViewData, onRegisterMissing,
+  assistantOpen, onToggleAssistant, headingRef }) {
   return (
     <Card className="p-4 sm:p-5">
-      <SectionTitle>매출 기록 비교</SectionTitle>
+      <h3 ref={headingRef} tabIndex={-1} className="mb-3 scroll-mt-20 text-sm font-semibold text-slate-800">
+        매출 기록 비교
+      </h3>
       <RevenueComparison data={data} onRegisterMissing={onRegisterMissing} registrationBusy={busy} />
       <div className="mt-3 flex flex-wrap gap-2">
         <button type="button" className={data.status === 'missing' && canWrite ? SECONDARY : PRIMARY} disabled={busy} aria-expanded={assistantOpen}
@@ -463,9 +466,13 @@ export default function InternalData() {
   const [busy, setBusy] = useState('')
   const requestInProgress = useRef(false)
   const [revision, setRevision] = useState(0)
+  const [closingRevision, setClosingRevision] = useState(0)
+  const [closingDestination, setClosingDestination] = useState(null)
   const [feedback, setFeedback] = useState({ message: '', error: '' })
   const [loadErrors, setLoadErrors] = useState({})
   const dataHeading = useRef(null)
+  const reconciliationHeading = useRef(null)
+  const closingDetail = useRef(null)
   const uploadResultHeading = useRef(null)
   const restoreHeading = useRef(null)
   const entryForm = useRef(null)
@@ -536,6 +543,17 @@ export default function InternalData() {
   }, [kind])
 
   useEffect(() => {
+    if (!closingDestination) return
+    const targets = { closing: closingDetail, reconciliation: reconciliationHeading, data: dataHeading }
+    const destination = closingDestination === 'reconciliation' && loadErrors.summary ? 'data' : closingDestination
+    const element = targets[destination].current
+    if (!element) return
+    element.scrollIntoView({ block: 'start' })
+    element.focus({ preventScroll: true })
+    setClosingDestination(null)
+  }, [closingDestination, loadErrors.summary, summary])
+
+  useEffect(() => {
     if (!form || !focusNewEntry.current) return
     focusNewEntry.current = false
     entryForm.current?.querySelector('input:not([readonly])')?.focus()
@@ -571,6 +589,7 @@ export default function InternalData() {
   }
   const changeView = (next, nextKind = kind) => {
     clearFeedback()
+    setClosingDestination(null)
     if (next !== 'history') setUploadResult(null)
     if (next !== 'changes') setRestorePreview(null)
     if (next !== tab || nextKind !== kind) {
@@ -586,6 +605,15 @@ export default function InternalData() {
     if (next !== 'upload' || nextKind !== kind) {
       selectUploadFile(null)
     }
+  }
+  const navigateFromClosing = (targetMonth, target) => {
+    selectMonth(targetMonth)
+    if (target === 'closing') {
+      setClosingDestination('closing')
+      return
+    }
+    changeView('data', target === 'reconciliation' ? 'customer_monthly' : target)
+    setClosingDestination(target === 'reconciliation' ? target : 'data')
   }
   const viewReconciliationData = nextKind => {
     if (nextKind === kind) {
@@ -887,6 +915,7 @@ export default function InternalData() {
             <CustomerReconciliation data={summary.reconciliation} canWrite={canWrite}
               busy={Boolean(busy)} onCoverageChange={changeCoverage} onViewData={viewReconciliationData}
               onRegisterMissing={canWrite ? registerMissing : undefined}
+              headingRef={reconciliationHeading}
               assistantOpen={assistantOpen} onToggleAssistant={() => setAssistantOpen(open => !open)} />
           )}
           {assistantOpen && (
@@ -1091,7 +1120,15 @@ export default function InternalData() {
           busy={Boolean(busy)} onLoadMore={loadMoreChanges} onRestore={canWrite ? previewRestore : undefined} />
       )}
       {['settlements', 'loans'].includes(tab) && <WorkspaceRecords key={tab} mode={tab} canWrite={canWrite} />}
-      {tab === 'closing' && <MonthlyClosing key={month} month={month} canWrite={canWrite} />}
+      {tab === 'closing' && (
+        <>
+          <ClosingOverview selectedMonth={month} revision={closingRevision} onNavigate={navigateFromClosing} />
+          <div ref={closingDetail} role="region" aria-label={month + ' 마감 상세'} tabIndex={-1} className="scroll-mt-20">
+            <MonthlyClosing key={month} month={month} canWrite={canWrite}
+              onRefresh={() => setClosingRevision(value => value + 1)} />
+          </div>
+        </>
+      )}
     </div>
   )
 }

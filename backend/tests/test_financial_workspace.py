@@ -1,5 +1,9 @@
 """내부 데이터 관리의 예정·기준일·월별 마감 흐름을 검증한다."""
 
+from datetime import datetime, timezone
+
+from app.routers import financial_workspace
+
 BASE = "/api/financial/workspace"
 
 
@@ -65,3 +69,52 @@ def test_monthly_close_requires_note_and_rechecks_changed_values(client, owner_h
     assert changed["status"] == "review" and changed["changed_items"] == ["financial_monthly"]
     assert client.post(path, json={**payload, "revision": changed["revision"]},
                        headers=owner_headers).json()["status"] == "closed"
+
+
+def test_closing_overview_uses_seoul_month_and_matches_detail(client, owner_headers, viewer_headers, monkeypatch):
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2096, 12, 31, 15, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(financial_workspace, "datetime", FixedDateTime)
+    overview = BASE + "/closing"
+    month = "2097-01"
+    detail = overview + "/" + month
+
+    assert client.get(overview).status_code == 401
+    rows = client.get(overview, headers=viewer_headers).json()["items"]
+    assert [row["month"] for row in rows] == [month, *(f"2096-{n:02d}" for n in range(12, 1, -1))]
+    assert rows[0]["status"] == "open"
+    assert rows[0]["checklist"]["financial_monthly"]["count"] == 0
+
+    record = {"month": month, "revenue": 1000, "operating_profit": 100}
+    assert client.post("/api/financial/monthly", json=record, headers=owner_headers).status_code == 200
+    assert client.post("/api/financial/records/customer_monthly", headers=owner_headers,
+                       json={"month": month, "customer_name": "마감 확인 거래처", "revenue": 900}).status_code == 200
+    assert client.put("/api/financial/customer-coverage/" + month, headers=owner_headers,
+                      json={"complete": True}).status_code == 200
+    state = client.get(detail, headers=viewer_headers).json()
+    assert state["checklist"]["reconciliation"]["status"] == "mismatch"
+    assert state["checklist"]["reconciliation"]["difference"] == 100
+    assert client.post(detail, headers=owner_headers, json={
+        "revision": state["revision"], "note": "매출 차이 확인",
+    }).status_code == 200
+    assert client.get(overview, headers=viewer_headers).json()["items"][0]["status"] == "closed"
+
+    assert client.post("/api/financial/monthly", headers=owner_headers,
+                       json={**record, "operating_profit": 200}).status_code == 200
+    state = client.get(detail, headers=viewer_headers).json()
+    row = client.get(overview, headers=viewer_headers).json()["items"][0]
+    assert row == {key: state[key] for key in ("month", "status", "checklist", "changed_items")}
+    assert row["status"] == "review"
+    assert row["changed_items"] == ["financial_monthly"]
+
+    signup = client.post("/api/auth/register", json={
+        "email": "closing-overview@test.dev", "password": "password123", "name": "마감 검증",
+    })
+    other_headers = {"Authorization": f"Bearer {signup.json()['token']}"}
+    assert client.post("/api/companies", headers=other_headers, json={"name": "별도 기업"}).status_code == 200
+    other = client.get(overview, headers=other_headers).json()["items"][0]
+    assert other["status"] == "open" and other["changed_items"] == []
+    assert other["checklist"]["customer_monthly"]["count"] == 0
